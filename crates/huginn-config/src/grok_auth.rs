@@ -183,7 +183,15 @@ fn installed_grok_cli_version() -> Option<&'static str> {
     }
     // The probe waits on a child. Off a worker this is a normal call; on a
     // multi-thread runtime it frees that worker for the wait.
-    let version = tokio::task::block_in_place(probe_grok_cli_version);
+    // `block_in_place` panics on a current-thread runtime, so fall back.
+    let version = if tokio::runtime::Handle::try_current()
+        .ok()
+        .is_some_and(|handle| handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
+    {
+        tokio::task::block_in_place(probe_grok_cli_version)
+    } else {
+        probe_grok_cli_version()
+    };
     match version {
         Some(version) => {
             let mut miss = MISS_AT.lock().unwrap_or_else(|err| err.into_inner());
@@ -576,7 +584,33 @@ fn entry_expired(entry: &GrokAuthEntry) -> bool {
     }
 }
 
+/// Run `f` off the current Tokio runtime when one is active.
+///
+/// `reqwest::blocking` starts and drops its own runtime. Doing that on a
+/// Tokio worker panics: "Cannot drop a runtime in a context where blocking
+/// is not allowed." `resolve_session` is called from `#[tokio::main]` during
+/// provider setup, so the HTTP exchange has to happen on a regular thread.
+fn run_outside_tokio<F, T>(f: F) -> Result<T, GrokAuthError>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    match tokio::runtime::Handle::try_current() {
+        Ok(_) => std::thread::spawn(f)
+            .join()
+            .map_err(|_| GrokAuthError::Refresh("token refresh worker thread panicked".into())),
+        Err(_) => Ok(f()),
+    }
+}
+
 fn refresh_entry(entry: &mut GrokAuthEntry) -> Result<(), GrokAuthError> {
+    let mut owned = entry.clone();
+    let refreshed = run_outside_tokio(move || refresh_entry_http(&mut owned).map(|()| owned))??;
+    *entry = refreshed;
+    Ok(())
+}
+
+fn refresh_entry_http(entry: &mut GrokAuthEntry) -> Result<(), GrokAuthError> {
     let refresh = entry
         .refresh_token
         .as_deref()
@@ -942,6 +976,58 @@ mod tests {
     #[test]
     fn proxy_base_url_default() {
         assert_eq!(DEFAULT_PROXY_BASE_URL, "https://cli-chat-proxy.grok.com/v1");
+    }
+
+    /// One-shot token endpoint for refresh tests. Returns 200 and a JSON body.
+    fn spawn_token_server(body: &str) -> (String, std::thread::JoinHandle<()>) {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind token server");
+        let addr = listener.local_addr().expect("local addr");
+        let body = body.to_string();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(response.as_bytes());
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    fn write_expiring_auth(path: &Path, issuer: &str, expires_at: &str) {
+        let mut file: BTreeMap<String, GrokAuthEntry> = BTreeMap::new();
+        let mut entry = sample_entry(expires_at);
+        entry.oidc_issuer = Some(issuer.into());
+        file.insert("https://auth.x.ai::abc".into(), entry);
+        fs::write(path, serde_json::to_vec_pretty(&file).unwrap()).unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn resolve_session_at_refreshes_from_inside_a_tokio_runtime() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("auth.json");
+        let (issuer, server) = spawn_token_server(
+            r#"{"access_token":"new-access","refresh_token":"new-refresh","expires_in":3600}"#,
+        );
+        let past = format_rfc3339(SystemTime::now() - Duration::from_secs(60));
+        write_expiring_auth(&path, &issuer, &past);
+
+        // This used to panic: reqwest::blocking dropped a runtime on a Tokio worker.
+        let session = resolve_session_at(&path).expect("refresh from tokio runtime");
+        assert_eq!(session.access_token, "new-access");
+        server.join().expect("token server");
+
+        let persisted: BTreeMap<String, GrokAuthEntry> =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let stored = persisted.get("https://auth.x.ai::abc").unwrap();
+        assert_eq!(stored.key, "new-access");
+        assert_eq!(stored.refresh_token.as_deref(), Some("new-refresh"));
     }
 
     #[cfg(unix)]

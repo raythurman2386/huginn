@@ -87,6 +87,57 @@ fn headless_without_task_errors() {
 }
 
 #[test]
+fn headless_without_task_errors_when_grok_token_needs_refresh() {
+    // Reproduces the panic when the default grok provider tried to refresh
+    // a near-expiry token with reqwest::blocking inside `#[tokio::main]`.
+    // The command must stay a clean usage error and must not hit the network.
+    let home = tempfile::tempdir().unwrap();
+    let grok_dir = home.path().join(".grok");
+    std::fs::create_dir_all(&grok_dir).unwrap();
+    let auth_path = grok_dir.join("auth.json");
+    let past = "2020-01-01T00:00:00Z";
+    let auth = serde_json::json!({
+        "https://auth.x.ai::abc": {
+            "key": "stale-access",
+            "refresh_token": "refresh-token",
+            "expires_at": past,
+            "oidc_issuer": "http://127.0.0.1:1",
+            "oidc_client_id": "client-id"
+        }
+    });
+    std::fs::write(&auth_path, serde_json::to_vec_pretty(&auth).unwrap()).unwrap();
+
+    let out = Command::new(huginn_bin())
+        .args(["--headless", "--context-window", "128000"])
+        .env("HOME", home.path())
+        .env("HUGINN_GROK_AUTH", &auth_path)
+        .env_remove("HUGINN_API_KEY")
+        .env_remove("HUGINN_PROVIDER")
+        .env_remove("DISPLAY")
+        .env_remove("WAYLAND_DISPLAY")
+        .output()
+        .expect("failed to spawn huginn");
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        !out.status.success(),
+        "headless with no task should fail, got status {:?}\n{combined}",
+        out.status
+    );
+    assert!(
+        !combined.contains("panicked") && !combined.contains("blocking is not allowed"),
+        "must not panic during token refresh, got: {combined}"
+    );
+    assert!(
+        combined.contains("No task provided") || combined.contains("Pass a prompt"),
+        "should print a no-task message, got: {combined}"
+    );
+}
+
+#[test]
 fn session_persistence_roundtrip() {
     // Run a one-shot task; even though the model is unreachable, the user
     // prompt is appended to a session before the network call. Verify a
