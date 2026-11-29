@@ -69,8 +69,9 @@ that target is source-only, if it builds. macOS code paths still compile
 (rlimits-only confinement) but there are no release builds for it.
 
 ```bash
-# Signed install of 0.7.0. Pass flags after -s -- when piping.
-curl -fsSL https://raw.githubusercontent.com/raythurman2386/huginn/master/install.sh | sh -s -- --version 0.7.0
+# Signed install of 0.7.0. The script is bash; pipe to bash, not sh.
+# Pass flags after -s -- when piping.
+curl -fsSL https://raw.githubusercontent.com/raythurman2386/huginn/master/install.sh | bash -s -- --version 0.7.0
 ```
 
 The script detects your platform, downloads the named (or latest)
@@ -80,11 +81,15 @@ Ed25519 key, and installs to `~/.cargo/bin`. A missing checksum, a
 missing signature, or a bad signature refuses the install.
 
 The current latest tag is 0.7.1, and that GitHub Release has
-`checksums.txt` but no `checksums.txt.sig`. A bare `curl … | sh`,
-`install.sh --version 0.7.1`, `huginn self update` (latest), and
-`huginn self update --version 0.7.1` will all refuse until a signed
-0.7.1 or a newer signed tag is published. Until then, install 0.7.0 as
-above, or build from source.
+`checksums.txt` but no `checksums.txt.sig`. When the script runs under
+bash, a bare `curl … | bash` (no `--version`), `install.sh --version
+0.7.1`, `huginn self update` (latest), and `huginn self update
+--version 0.7.1` will all refuse the missing signature until a signed
+0.7.1 or a newer signed tag is published. Do not pipe the script to
+`sh`: on Debian, Ubuntu, and Raspberry Pi OS, `sh` is dash, and a
+`curl … | sh` pipe fails during option parsing (`[[: not found`)
+instead of checking the signature. Until a signed newer release
+exists, install 0.7.0 as above, or build from source.
 
 Script options: `--version VERSION` (a specific release, default
 latest), `--to DIR` (install directory, default `~/.cargo/bin`),
@@ -420,7 +425,7 @@ openssl pkeyutl -verify -rawin \
   -in checksums.txt \
   -sigfile checksums.txt.sig \
   -pubin -inkey huginn-signing-key.pub
-sha256sum -c checksums.txt
+sha256sum -c --ignore-missing checksums.txt
 ```
 
 `HUGINN_SIGNING_PUBLIC_KEY` can override the embedded key for
