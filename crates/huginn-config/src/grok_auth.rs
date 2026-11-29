@@ -1162,6 +1162,12 @@ mod tests {
         refresh_from_local_token_server();
     }
 
+    // A Tokio blocking-pool thread is already a safe context for
+    // `reqwest::blocking` to build and drop its runtime, so this test still
+    // passes if `run_outside_tokio` is forced to run inline. It documents
+    // that refresh remains correct on the `spawn_blocking` path (including
+    // the agent 401 retry). The current_thread and multi_thread tests are
+    // the ones that fail if the wrap is removed.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn resolve_session_at_refreshes_from_inside_spawn_blocking() {
         tokio::task::spawn_blocking(refresh_from_local_token_server)
