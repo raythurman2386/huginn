@@ -162,11 +162,9 @@ implemented.
 - [ ] **A6**: `huginn --help` and the README install snippets match the
   current version and flags. Flags and help were re-checked against
   `huginn --help` / `huginn self update --help` / `huginn login --help`.
-  The v0.7.1 GitHub Release has `checksums.txt` but no
-  `checksums.txt.sig`, so a "latest" or `--version 0.7.1` install
-  refuses. The README now documents that and points at a signed 0.7.0
-  install or a source build until a signed release is published.
-  Re-check after the next signed release.
+  The v0.7.1 GitHub Release now has `checksums.txt.sig`; the README pins
+  a signed `--version 0.7.1` install and no longer describes 0.7.1 as
+  unsigned. Re-check after the 0.7.2 tag is published.
 - [x] **F1**: This roadmap stays in a Done / Next / Non-goals shape, and
   does not describe shipped features as future work.
 - [x] **F2**: [docs/troubleshooting.md](docs/troubleshooting.md) covers
