@@ -86,6 +86,102 @@ fn headless_without_task_errors() {
     );
 }
 
+fn spawn_canary() -> (
+    String,
+    std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    std::sync::Arc<std::sync::atomic::AtomicBool>,
+    std::thread::JoinHandle<()>,
+) {
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind canary");
+    listener.set_nonblocking(true).expect("nonblocking canary");
+    let addr = listener.local_addr().expect("canary addr");
+    let hits = Arc::new(AtomicUsize::new(0));
+    let stop = Arc::new(AtomicBool::new(false));
+    let hits_thread = hits.clone();
+    let stop_thread = stop.clone();
+    let handle = std::thread::spawn(move || {
+        let started = Instant::now();
+        while !stop_thread.load(Ordering::SeqCst) && started.elapsed() < Duration::from_secs(15) {
+            match listener.accept() {
+                Ok(_) => {
+                    hits_thread.fetch_add(1, Ordering::SeqCst);
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    (format!("http://{addr}"), hits, stop, handle)
+}
+
+#[test]
+fn headless_without_task_errors_when_grok_token_needs_refresh() {
+    // Reproduces the panic when the default grok provider tried to refresh
+    // a near-expiry token with reqwest::blocking inside `#[tokio::main]`.
+    // The command must stay a clean usage error and must not hit the network.
+    use std::sync::atomic::Ordering;
+
+    let (issuer, hits, stop, server) = spawn_canary();
+    let home = tempfile::tempdir().unwrap();
+    let grok_dir = home.path().join(".grok");
+    std::fs::create_dir_all(&grok_dir).unwrap();
+    let auth_path = grok_dir.join("auth.json");
+    let past = "2020-01-01T00:00:00Z";
+    let auth = serde_json::json!({
+        "https://auth.x.ai::abc": {
+            "key": "stale-access",
+            "refresh_token": "refresh-token",
+            "expires_at": past,
+            "oidc_issuer": issuer,
+            "oidc_client_id": "client-id"
+        }
+    });
+    std::fs::write(&auth_path, serde_json::to_vec_pretty(&auth).unwrap()).unwrap();
+
+    let out = Command::new(huginn_bin())
+        .args(["--headless", "--context-window", "128000"])
+        .env("HOME", home.path())
+        .env("HUGINN_GROK_AUTH", &auth_path)
+        .env_remove("HUGINN_API_KEY")
+        .env_remove("HUGINN_PROVIDER")
+        .env_remove("DISPLAY")
+        .env_remove("WAYLAND_DISPLAY")
+        .output()
+        .expect("failed to spawn huginn");
+    stop.store(true, Ordering::SeqCst);
+    let _ = server.join();
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        0,
+        "token canary must not be contacted for a no-task usage error"
+    );
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        !out.status.success(),
+        "headless with no task should fail, got status {:?}\n{combined}",
+        out.status
+    );
+    assert!(
+        !combined.contains("panicked") && !combined.contains("blocking is not allowed"),
+        "must not panic during token refresh, got: {combined}"
+    );
+    assert!(
+        combined.contains("No task provided") || combined.contains("Pass a prompt"),
+        "should print a no-task message, got: {combined}"
+    );
+}
+
 #[test]
 fn session_persistence_roundtrip() {
     // Run a one-shot task; even though the model is unreachable, the user

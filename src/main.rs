@@ -299,6 +299,22 @@ async fn main() -> Result<()> {
         }
     }
 
+    // Fail before provider setup. `resolve_provider` for the default grok
+    // provider reads ~/.grok/auth.json and may refresh the token. That must
+    // not run for a usage error, and `--list-sessions` / `--export` / `--acp`
+    // stay valid without a prompt.
+    let task = cli.prompt.clone().unwrap_or_else(|| cli.task.join(" "));
+    if task.is_empty()
+        && cli.headless
+        && !cli.tui
+        && !cli.list_sessions
+        && cli.export.is_none()
+        && !cli.acp
+    {
+        eprintln!("No task provided. Pass a prompt or run without args for TUI.");
+        std::process::exit(1);
+    }
+
     let cli_workspace_arg = cli.workspace.clone();
     let workspace = cli
         .workspace
@@ -563,12 +579,6 @@ async fn main() -> Result<()> {
 
     let task = cli.prompt.unwrap_or_else(|| cli.task.join(" "));
 
-    // Headless with no prompt fails before auth so `--headless` alone stays
-    // a usage error even when the default provider is grok and no session exists.
-    if task.is_empty() && cli.headless && !cli.tui {
-        eprintln!("No task provided. Pass a prompt or run without args for TUI.");
-        std::process::exit(1);
-    }
     if let Some(msg) = settings.provider.grok_login_required() {
         anyhow::bail!(msg);
     }

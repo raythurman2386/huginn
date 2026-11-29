@@ -18,6 +18,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Fixed
 
 - Bumped the transitive `url` crate from 2.5.8 to 2.5.9 to clear [RUSTSEC-2026-0592](https://rustsec.org/advisories/RUSTSEC-2026-0592) (stack overflow in `Url::origin()` on nested `blob:` URLs). This was failing the CI Audit job on master.
+- Grok token refresh no longer panics when it runs inside the Tokio runtime. `huginn --headless` with no prompt is now a clean usage error before any auth or network work, even if `~/.grok/auth.json` has a token that needs refresh. Refresh regression tests cover current-thread and multi-thread runtimes (those fail if the wrap is removed). A `spawn_blocking` test documents that refresh still works on Tokio's blocking pool, which was already a safe context. The CLI smoke test asserts that a local token canary is never contacted. Failed token-endpoint bodies no longer echo refresh tokens or other token-shaped fields into the error text.
 
 ## [0.7.1] - 2026-11-10
 
