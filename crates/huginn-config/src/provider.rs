@@ -376,10 +376,30 @@ pub fn is_known_provider(cfg: &ConfigFile, name: &str) -> bool {
     BUILTIN_NAMES.contains(&name) || cfg.providers.contains_key(name)
 }
 
+/// Run `reqwest::blocking` work off any current Tokio runtime so building and
+/// dropping its private runtime cannot panic a worker thread.
+fn run_outside_tokio<F, T>(f: F) -> T
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + Default + 'static,
+{
+    match tokio::runtime::Handle::try_current() {
+        Ok(_) => std::thread::spawn(f)
+            .join()
+            .unwrap_or_else(|_| T::default()),
+        Err(_) => f(),
+    }
+}
+
 /// Live model ids from the provider's `/models` or Ollama `/api/tags`.
 ///
 /// An empty list means the endpoint was unreachable or returned nothing.
 pub fn fetch_live_provider_models(provider: &Provider) -> Vec<String> {
+    let provider = provider.clone();
+    run_outside_tokio(move || fetch_live_provider_models_http(&provider))
+}
+
+fn fetch_live_provider_models_http(provider: &Provider) -> Vec<String> {
     let base = provider.base_url.trim_end_matches('/');
     let urls = if base.contains("/v1") {
         vec![
@@ -821,5 +841,61 @@ base_url = "http://workspace:11434/v1"
         );
         assert_eq!(ollama.api_key_env.as_deref(), Some("OLLAMA_API_KEY"));
         assert_eq!(ollama.default_model.as_deref(), Some("gemma4:latest"));
+    }
+
+    fn test_provider(base_url: &str) -> Provider {
+        Provider {
+            name: "canary".into(),
+            base_url: base_url.into(),
+            api_key: None,
+            api_key_env: None,
+            default_model: "m".into(),
+            request_headers: Vec::new(),
+        }
+    }
+
+    fn spawn_models_server(body: &str) -> (String, std::thread::JoinHandle<()>) {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind models server");
+        let addr = listener.local_addr().expect("local addr");
+        let body = body.to_string();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(response.as_bytes());
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    fn fetch_live_models_from_local_server() {
+        let (base, server) = spawn_models_server(r#"{"data":[{"id":"canary-model"}]}"#);
+        let models = fetch_live_provider_models(&test_provider(&format!("{base}/v1")));
+        assert_eq!(models, vec!["canary-model".to_string()]);
+        server.join().expect("models server");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn fetch_live_provider_models_from_inside_a_current_thread_runtime() {
+        // This used to panic: reqwest::blocking dropped a runtime on a Tokio worker.
+        fetch_live_models_from_local_server();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn fetch_live_provider_models_from_inside_a_multi_thread_runtime() {
+        fetch_live_models_from_local_server();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn fetch_live_provider_models_does_not_panic_when_endpoint_is_down() {
+        let models = fetch_live_provider_models(&test_provider("http://127.0.0.1:1/v1"));
+        assert!(models.is_empty());
     }
 }
