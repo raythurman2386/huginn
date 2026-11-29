@@ -113,4 +113,4 @@ jobs:
             echo ""
             echo "Then confirm the GitHub Release lists \`checksums.txt.sig\` and a pinned install prints Signature OK and Checksum OK."
           } >> "$GITHUB_STEP_SUMMARY"
-          echo "::warning::title=Offline signing required::${tag} has no checksums.txt.sig until you run scripts/sign-releases.sh ${tag} && scripts/upload-release-sigs.sh ${tag}. The secret key never enters CI."
+          echo "::warning title=Offline signing required::${tag} has no checksums.txt.sig until you run scripts/sign-releases.sh ${tag} && scripts/upload-release-sigs.sh ${tag}. The secret key never enters CI."
