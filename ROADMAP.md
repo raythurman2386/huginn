@@ -6,7 +6,7 @@ Grok Build's layout and not a 60-crate monorepo. Design decisions stay
 grounded in `xai-org/grok-build` patterns and in cross-agent research
 (Aider, Goose, Cline, Continue), without copying their sprawl.
 
-Huginn is at **0.7.x** (current tag **0.7.1**). The mini-harness rework that
+Huginn is at **0.7.x** (current tag **0.7.2**). The mini-harness rework that
 closed at 0.2.6 is long shipped. So is a lot of work that landed after the
 old "Next (polish, 0.3)" checklist. This file describes what is already in
 the tree, which of those old 0.3 gate items are still open, and some
@@ -45,7 +45,7 @@ commitments.
 
 ---
 
-## Shipped (through 0.7.1)
+## Shipped (through 0.7.2)
 
 ### 0.2.6: the mini-harness
 
@@ -141,9 +141,16 @@ switches both when the prefix is a known provider. A
 catalog for completion and the ACP picker; an empty list keeps the list
 underneath it.
 
-The latest git tag at the time of this rewrite is `v0.7.1`. Master may
-be a few commits ahead of that tag (dependency and docs work) without a
-new version bump.
+### 0.7.2
+
+The v0.7.2 GitHub Release is signed (`checksums.txt.sig` was uploaded after
+the release workflow). v0.7.1's missing signature was added to that
+existing release as well. README and `install.sh` examples pin
+`--version 0.7.2`. A bare latest install and a self-update from 0.7.1 to
+0.7.2 both verified (Signature OK, Checksum OK).
+
+The current git tag is `v0.7.2`. Master may be a few commits ahead of
+that tag (docs follow-up) without a new version bump.
 
 ---
 
@@ -159,12 +166,15 @@ implemented.
   The troubleshooting page documents this, but this rewrite did not include a
   live run that forces a mid-stream drop. Still an open live-verification
   item.
-- [ ] **A6**: `huginn --help` and the README install snippets match the
+- [x] **A6**: `huginn --help` and the README install snippets match the
   current version and flags. Flags and help were re-checked against
   `huginn --help` / `huginn self update --help` / `huginn login --help`.
-  The v0.7.1 GitHub Release now has `checksums.txt.sig`; the README pins
-  a signed `--version 0.7.1` install and no longer describes 0.7.1 as
-  unsigned. Re-check after the 0.7.2 tag is published.
+  v0.7.2 is published and signed. The README and `install.sh` usage() pin
+  `--version 0.7.2`, still prefer a pinned install over a bare latest
+  pipe, and still pipe to `bash`, not `sh`. A throwaway-HOME proof of a
+  bare latest install printed Signature OK, Checksum OK, and
+  `huginn 0.7.2`. A 0.7.1 install in the same setup self-updated to 0.7.2
+  with the same checks.
 - [x] **F1**: This roadmap stays in a Done / Next / Non-goals shape, and
   does not describe shipped features as future work.
 - [x] **F2**: [docs/troubleshooting.md](docs/troubleshooting.md) covers

@@ -50,13 +50,13 @@ of working around it.
 `session/new`. Tools show up as `{name}__{tool}`. No marketplace, no
 HTTP/SSE transport.
 
-The latest release tag is **0.7.1** (model picker). That release is
-signed: the GitHub Release includes `checksums.txt.sig`, so the install
-script and `huginn self update` accept it (see Install). 0.7.0
-was the rename from Raven. There is no `raven` alias, no `RAVEN_*`
-fallback, and no automatic move of `~/.raven`. If you are coming from
-0.6.x, install 0.7.1 or build from source. The Ed25519 signing key is
-the same one as before.
+The latest release tag is **0.7.2**. That release is signed: the GitHub
+Release includes `checksums.txt.sig`, so the install script and
+`huginn self update` accept it (see Install). 0.7.1 added the model
+picker. 0.7.0 was the rename from Raven. There is no `raven` alias, no
+`RAVEN_*` fallback, and no automatic move of `~/.raven`. If you are
+coming from 0.6.x, install 0.7.2 or build from source. The Ed25519
+signing key is the same one as before.
 
 ---
 
@@ -69,9 +69,9 @@ that target is source-only, if it builds. macOS code paths still compile
 (rlimits-only confinement) but there are no release builds for it.
 
 ```bash
-# Signed install of 0.7.1. The script is bash; pipe to bash, not sh.
+# Signed install of 0.7.2. The script is bash; pipe to bash, not sh.
 # Pass flags after -s -- when piping. Prefer a pinned version over a bare latest pipe.
-curl -fsSL https://raw.githubusercontent.com/raythurman2386/huginn/master/install.sh | bash -s -- --version 0.7.1
+curl -fsSL https://raw.githubusercontent.com/raythurman2386/huginn/master/install.sh | bash -s -- --version 0.7.2
 ```
 
 The script detects your platform, downloads the named (or latest)
@@ -80,8 +80,8 @@ against a `checksums.txt` manifest that must be signed with a pinned
 Ed25519 key, and installs to `~/.cargo/bin`. A missing checksum, a
 missing signature, or a bad signature refuses the install.
 
-The current latest tag is 0.7.1, and that GitHub Release is signed.
-Prefer a pinned install (`--version 0.7.1`) over a bare `curl … | bash`
+The current latest tag is 0.7.2, and that GitHub Release is signed.
+Prefer a pinned install (`--version 0.7.2`) over a bare `curl … | bash`
 with no version, so a newer unsigned or broken "latest" tag cannot
 surprise you. Do not pipe the script to `sh`: on Debian, Ubuntu, and
 Raspberry Pi OS, `sh` is dash, and a `curl … | sh` pipe fails during
@@ -99,9 +99,9 @@ toolchain in `rust-toolchain.toml`).
 To update a binary that is already installed:
 
 ```bash
-huginn self update --version 0.7.1   # or v0.7.1; pinned signed release
+huginn self update --version 0.7.2   # or v0.7.2; pinned signed release
 huginn self update --rollback        # restore the previous binary from the .old backup
-# huginn self update                 # latest; currently 0.7.1, which is signed
+# huginn self update                 # latest; currently 0.7.2, which is signed
 ```
 
 Self-update uses the same signature and checksum checks, in-process,
@@ -230,7 +230,7 @@ not have it.
 |---|---|
 | `huginn login` | Sign in through Grok Build (`grok login`) so the `grok` provider can use the subscription |
 | `huginn self update` | Download, verify, and install the latest (or a pinned) release |
-| `huginn self update --version <VERSION>` | Pin a release (`0.7.1` or `v0.7.1`). The current latest tag, 0.7.1, is signed |
+| `huginn self update --version <VERSION>` | Pin a release (`0.7.2` or `v0.7.2`). The current latest tag, 0.7.2, is signed |
 | `huginn self update --rollback` | Restore the previous binary from the `.old` backup |
 | `huginn help` | Print this help, or help for a subcommand |
 
@@ -405,11 +405,11 @@ The install script and `huginn self update` both:
 3. Check that the artifact's SHA-256 matches the signed manifest.
 4. Refuse the install or update if any of those steps fail.
 
-The v0.7.1 GitHub Release includes `checksums.txt`, `checksums.txt.sig`,
-and the x86_64 and aarch64 binaries. Those four steps succeed for 0.7.1,
-for 0.7.0, and for "latest" while the latest tag is signed. A release
-without `checksums.txt.sig` is refused; the install script will not skip
-that check.
+The v0.7.2 GitHub Release includes `checksums.txt`, `checksums.txt.sig`,
+and the x86_64 and aarch64 binaries. Those four steps succeed for 0.7.2,
+for 0.7.1, for 0.7.0, and for "latest" while the latest tag is signed. A
+release without `checksums.txt.sig` is refused; the install script will
+not skip that check.
 
 You can do the same checks by hand after downloading `checksums.txt`,
 `checksums.txt.sig`, and the artifact from a signed release, plus
