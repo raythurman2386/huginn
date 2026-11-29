@@ -91,3 +91,26 @@ jobs:
         with:
           files: artifacts/*
           generate_release_notes: true
+
+      # The secret key never enters CI. 0.7.1 shipped checksums.txt but the
+      # offline sign-and-upload step was skipped, so install.sh refused the tag
+      # until checksums.txt.sig was added later. This reminder is the guard.
+      - name: Remind maintainer to sign checksums offline
+        run: |
+          tag="${{ github.ref_name }}"
+          {
+            echo "## Sign this release offline"
+            echo ""
+            echo "The release workflow does not sign \`checksums.txt\`. The Ed25519 secret key never enters CI."
+            echo "Until \`checksums.txt.sig\` is uploaded, \`install.sh\` and \`huginn self update\` will refuse \`${tag}\`."
+            echo ""
+            echo "On the signing machine run:"
+            echo ""
+            echo "\`\`\`bash"
+            echo "scripts/sign-releases.sh ${tag}"
+            echo "scripts/upload-release-sigs.sh ${tag}"
+            echo "\`\`\`"
+            echo ""
+            echo "Then confirm the GitHub Release lists \`checksums.txt.sig\` and a pinned install prints Signature OK and Checksum OK."
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "::warning::title=Offline signing required::${tag} has no checksums.txt.sig until you run scripts/sign-releases.sh ${tag} && scripts/upload-release-sigs.sh ${tag}. The secret key never enters CI."

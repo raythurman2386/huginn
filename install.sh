@@ -36,8 +36,8 @@ Environment:
   HUGINN_RELEASE_BASE_URL  Override the release artifact base URL (same as --url)
 
 Examples:
-  curl -fsSL https://raw.githubusercontent.com/$REPO/master/install.sh | bash
-  $0 --version 0.1.6
+  curl -fsSL https://raw.githubusercontent.com/$REPO/master/install.sh | bash -s -- --version 0.7.1
+  $0 --version 0.7.1
   $0 --to /usr/local/bin
 EOF
     exit 0
