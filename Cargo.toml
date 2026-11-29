@@ -91,6 +91,7 @@ base64 = { workspace = true }
 [dev-dependencies]
 criterion = { workspace = true }
 libc = { workspace = true }
+serde_json = { workspace = true }
 
 [[bench]]
 name = "tokenizer"

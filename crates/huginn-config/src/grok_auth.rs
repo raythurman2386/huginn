@@ -183,7 +183,15 @@ fn installed_grok_cli_version() -> Option<&'static str> {
     }
     // The probe waits on a child. Off a worker this is a normal call; on a
     // multi-thread runtime it frees that worker for the wait.
-    let version = tokio::task::block_in_place(probe_grok_cli_version);
+    // `block_in_place` panics on a current-thread runtime, so fall back.
+    let version = if tokio::runtime::Handle::try_current()
+        .ok()
+        .is_some_and(|handle| handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
+    {
+        tokio::task::block_in_place(probe_grok_cli_version)
+    } else {
+        probe_grok_cli_version()
+    };
     match version {
         Some(version) => {
             let mut miss = MISS_AT.lock().unwrap_or_else(|err| err.into_inner());
@@ -576,7 +584,156 @@ fn entry_expired(entry: &GrokAuthEntry) -> bool {
     }
 }
 
+/// Run `f` off the current Tokio runtime when one is active.
+///
+/// `reqwest::blocking` starts and drops its own runtime. Doing that on a
+/// Tokio worker panics: "Cannot drop a runtime in a context where blocking
+/// is not allowed." `resolve_session` is called from `#[tokio::main]` during
+/// provider setup, so the HTTP exchange has to happen on a regular thread.
+fn run_outside_tokio<F, T>(f: F) -> Result<T, GrokAuthError>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    match tokio::runtime::Handle::try_current() {
+        Ok(_) => std::thread::spawn(f)
+            .join()
+            .map_err(|_| GrokAuthError::Refresh("token refresh worker thread panicked".into())),
+        Err(_) => Ok(f()),
+    }
+}
+
+/// Clip an error body and strip token-shaped values so a token endpoint that
+/// echoes the refresh token (or other secrets) does not leak them through
+/// `GrokAuthError::Refresh` into logs.
+fn redact_error_body(body: &str, secrets: &[&str]) -> String {
+    let mut text: String = body.chars().take(200).collect();
+    for secret in secrets {
+        if !secret.is_empty() {
+            text = text.replace(secret, "[redacted]");
+        }
+    }
+    redact_token_shaped(&text)
+}
+
+fn redact_token_shaped(input: &str) -> String {
+    const KEYS: &[&str] = &[
+        "access_token",
+        "refresh_token",
+        "id_token",
+        "client_secret",
+        "api_key",
+        "password",
+        "secret",
+        "token",
+        "authorization",
+    ];
+    let mut text = input.to_string();
+    for key in KEYS {
+        text = redact_json_string_field(&text, key);
+        text = redact_form_field(&text, key);
+    }
+    redact_bearer(&text)
+}
+
+fn redact_json_string_field(input: &str, key: &str) -> String {
+    let needle = format!("\"{key}\"");
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(at) = rest.find(&needle) {
+        out.push_str(&rest[..at + needle.len()]);
+        let after = &rest[at + needle.len()..];
+        let trimmed = after.trim_start();
+        let skipped = after.len() - trimmed.len();
+        out.push_str(&after[..skipped]);
+        if let Some(colon_rest) = trimmed.strip_prefix(':') {
+            out.push(':');
+            let value_side = colon_rest.trim_start();
+            out.push_str(&colon_rest[..colon_rest.len() - value_side.len()]);
+            if let Some(quoted) = value_side.strip_prefix('"') {
+                out.push_str("\"[redacted]\"");
+                if let Some(end) = quoted.find('"') {
+                    rest = &quoted[end + 1..];
+                    continue;
+                }
+                rest = "";
+                continue;
+            }
+            rest = value_side;
+            continue;
+        }
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
+fn redact_form_field(input: &str, key: &str) -> String {
+    let needle = format!("{key}=");
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(at) = find_form_key(rest, &needle) {
+        out.push_str(&rest[..at + needle.len()]);
+        let after = &rest[at + needle.len()..];
+        let end = after
+            .find(|c: char| c == '&' || c.is_whitespace())
+            .unwrap_or(after.len());
+        out.push_str("[redacted]");
+        rest = &after[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn find_form_key(haystack: &str, needle: &str) -> Option<usize> {
+    let mut start = 0;
+    while let Some(at) = haystack[start..].find(needle) {
+        let abs = start + at;
+        let ok_before = abs == 0
+            || matches!(
+                haystack.as_bytes().get(abs - 1),
+                Some(b'&' | b'?' | b'\n' | b'\r' | b' ' | b'\t')
+            );
+        if ok_before {
+            return Some(abs);
+        }
+        start = abs + 1;
+    }
+    None
+}
+
+fn redact_bearer(input: &str) -> String {
+    const PREFIXES: &[&str] = &["Bearer ", "bearer ", "BEARER "];
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    loop {
+        let next = PREFIXES
+            .iter()
+            .filter_map(|p| rest.find(p).map(|at| (at, *p)))
+            .min_by_key(|(at, _)| *at);
+        let Some((at, prefix)) = next else {
+            out.push_str(rest);
+            break;
+        };
+        out.push_str(&rest[..at + prefix.len()]);
+        let after = &rest[at + prefix.len()..];
+        let end = after
+            .find(|c: char| c.is_whitespace() || c == '"' || c == ',')
+            .unwrap_or(after.len());
+        out.push_str("[redacted]");
+        rest = &after[end..];
+    }
+    out
+}
+
 fn refresh_entry(entry: &mut GrokAuthEntry) -> Result<(), GrokAuthError> {
+    let mut owned = entry.clone();
+    let refreshed = run_outside_tokio(move || refresh_entry_http(&mut owned).map(|()| owned))??;
+    *entry = refreshed;
+    Ok(())
+}
+
+fn refresh_entry_http(entry: &mut GrokAuthEntry) -> Result<(), GrokAuthError> {
     let refresh = entry
         .refresh_token
         .as_deref()
@@ -618,7 +775,7 @@ fn refresh_entry(entry: &mut GrokAuthEntry) -> Result<(), GrokAuthError> {
         let body = resp.text().unwrap_or_default();
         return Err(GrokAuthError::Refresh(format!(
             "HTTP {status}: {}",
-            body.chars().take(200).collect::<String>()
+            redact_error_body(&body, &[refresh])
         )));
     }
 
@@ -942,6 +1099,111 @@ mod tests {
     #[test]
     fn proxy_base_url_default() {
         assert_eq!(DEFAULT_PROXY_BASE_URL, "https://cli-chat-proxy.grok.com/v1");
+    }
+
+    /// One-shot token endpoint for refresh tests. Returns 200 and a JSON body.
+    fn spawn_token_server(body: &str) -> (String, std::thread::JoinHandle<()>) {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind token server");
+        let addr = listener.local_addr().expect("local addr");
+        let body = body.to_string();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(response.as_bytes());
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    fn write_expiring_auth(path: &Path, issuer: &str, expires_at: &str) {
+        let mut file: BTreeMap<String, GrokAuthEntry> = BTreeMap::new();
+        let mut entry = sample_entry(expires_at);
+        entry.oidc_issuer = Some(issuer.into());
+        file.insert("https://auth.x.ai::abc".into(), entry);
+        fs::write(path, serde_json::to_vec_pretty(&file).unwrap()).unwrap();
+    }
+
+    fn refresh_from_local_token_server() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("auth.json");
+        let (issuer, server) = spawn_token_server(
+            r#"{"access_token":"new-access","refresh_token":"new-refresh","expires_in":3600}"#,
+        );
+        let past = format_rfc3339(SystemTime::now() - Duration::from_secs(60));
+        write_expiring_auth(&path, &issuer, &past);
+
+        // This used to panic: reqwest::blocking dropped a runtime on a Tokio worker.
+        let session = resolve_session_at(&path).expect("refresh from tokio runtime");
+        assert_eq!(session.access_token, "new-access");
+        server.join().expect("token server");
+
+        let persisted: BTreeMap<String, GrokAuthEntry> =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let stored = persisted.get("https://auth.x.ai::abc").unwrap();
+        assert_eq!(stored.key, "new-access");
+        assert_eq!(stored.refresh_token.as_deref(), Some("new-refresh"));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn resolve_session_at_refreshes_from_inside_a_current_thread_runtime() {
+        refresh_from_local_token_server();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn resolve_session_at_refreshes_from_inside_a_multi_thread_runtime() {
+        refresh_from_local_token_server();
+    }
+
+    // A Tokio blocking-pool thread is already a safe context for
+    // `reqwest::blocking` to build and drop its runtime, so this test still
+    // passes if `run_outside_tokio` is forced to run inline. It documents
+    // that refresh remains correct on the `spawn_blocking` path (including
+    // the agent 401 retry). The current_thread and multi_thread tests are
+    // the ones that fail if the wrap is removed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn resolve_session_at_refreshes_from_inside_spawn_blocking() {
+        tokio::task::spawn_blocking(refresh_from_local_token_server)
+            .await
+            .expect("spawn_blocking join");
+    }
+
+    #[test]
+    fn redact_error_body_strips_echoed_refresh_token_and_token_fields() {
+        let body = redact_error_body(
+            r#"{"error":"invalid_grant","refresh_token":"super-secret-refresh","access_token":"super-secret-access"}"#,
+            &["also-this-secret"],
+        );
+        assert!(!body.contains("super-secret-refresh"), "{body}");
+        assert!(!body.contains("super-secret-access"), "{body}");
+        assert!(body.contains("[redacted]"), "{body}");
+        assert!(body.contains("invalid_grant"), "{body}");
+
+        let echoed = redact_error_body(
+            "token rejected: also-this-secret please retry",
+            &["also-this-secret"],
+        );
+        assert!(!echoed.contains("also-this-secret"), "{echoed}");
+        assert!(echoed.contains("[redacted]"), "{echoed}");
+
+        let form = redact_token_shaped("error=denied&refresh_token=form-secret-value&hint=no");
+        assert!(!form.contains("form-secret-value"), "{form}");
+        assert!(form.contains("refresh_token=[redacted]"), "{form}");
+        assert!(form.contains("hint=no"), "{form}");
+
+        let bearer = redact_token_shaped("Authorization: Bearer abc.def.ghi is bad");
+        assert!(!bearer.contains("abc.def.ghi"), "{bearer}");
+        assert!(bearer.contains("Bearer [redacted]"), "{bearer}");
+
+        let clean = redact_error_body(r#"{"error":"server"}"#, &[]);
+        assert_eq!(clean, r#"{"error":"server"}"#);
     }
 
     #[cfg(unix)]

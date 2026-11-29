@@ -11,10 +11,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Changed
 
 - Dependency updates: clap 4.6.10, walkdir 2.5.1, ignore 0.4.35, landlock 0.4.8, zip 9.8.2, anyhow 1.0.105, toml 1.2.3, and softprops/action-gh-release 3.0.4.
+- Rewrote `README.md` so it matches 0.7.x: install and signing verification, auth and providers, the model picker, commands and flags checked against `--help`, config paths under `~/.huginn`, sandbox and trust, and headless mode.
+- Rewrote `ROADMAP.md` for 0.7.x. The old 0.3 polish checklist is carried forward honestly (verified items only when actually checked). A Next and Exploring section lists Muninn integration, scheduled jobs, multimodal image input, and cleanup as candidates, not commitments.
+- Docs follow-up: the README no longer presents 0.7.1 as a working signed install (that release has `checksums.txt` but no `checksums.txt.sig`), drops armv7 from current prebuilt platforms, and documents `--system` as the runtime actually behaves (accepted with `--yolo`, rejected with `--acp` / `--parallel` / `--workspace`). The `--system` clap help text is corrected to match. ROADMAP A6 is reopened until a signed release is published. Install examples pipe to `bash`, not `sh`, because `install.sh` uses bash and fails under dash (the default `sh` on Debian, Ubuntu, and Raspberry Pi OS). The manual checksum recipe uses `sha256sum -c --ignore-missing`.
 
 ### Fixed
 
 - Bumped the transitive `url` crate from 2.5.8 to 2.5.9 to clear [RUSTSEC-2026-0592](https://rustsec.org/advisories/RUSTSEC-2026-0592) (stack overflow in `Url::origin()` on nested `blob:` URLs). This was failing the CI Audit job on master.
+- Grok token refresh no longer panics when it runs inside the Tokio runtime. `huginn --headless` with no prompt is now a clean usage error before any auth or network work, even if `~/.grok/auth.json` has a token that needs refresh. Refresh regression tests cover current-thread and multi-thread runtimes (those fail if the wrap is removed). A `spawn_blocking` test documents that refresh still works on Tokio's blocking pool, which was already a safe context. The CLI smoke test asserts that a local token canary is never contacted. Failed token-endpoint bodies no longer echo refresh tokens or other token-shaped fields into the error text.
 - Fetching a provider's live model list no longer panics when it runs inside the Tokio runtime (TUI `/model` completion, the ACP model picker, and first-run onboarding). HTTP 401 and other fetch failures now emit a `tracing` warning with the provider, URL, and status or transport error, but not the response body. A worker-thread panic is logged as an error and still returns an empty list.
 
 ## [0.7.1] - 2026-11-10
@@ -58,7 +62,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 There is no automatic migration. On a machine that ran raven, do this once:
 
 1. Back up `~/.raven`, including `signing/` if it is there.
-2. Reinstall with the install script: `curl -fsSL https://raw.githubusercontent.com/raythurman2386/huginn/master/install.sh | sh`. `raven self update` in 0.6.x cannot reach 0.7.0, because it looks for `raven-*` artifacts.
+2. Reinstall with the install script: `curl -fsSL https://raw.githubusercontent.com/raythurman2386/huginn/master/install.sh | bash -s -- --version 0.7.0`. `raven self update` in 0.6.x cannot reach 0.7.0, because it looks for `raven-*` artifacts.
 3. Delete the old `raven` binary: `cargo uninstall raven`, or remove `~/.cargo/bin/raven` and `~/.cargo/bin/raven.old`.
 4. Move `~/.raven` into `~/.huginn`. Usually `~/.huginn` already exists by now: running `huginn` once (for example after step 2) creates it, and so does putting `signing/` there first. A plain `mv` would then nest the old folder as `~/.huginn/.raven`. If `~/.huginn` does not exist, run `mv ~/.raven ~/.huginn`. Otherwise run `cp -an ~/.raven/. ~/.huginn/`, which never overwrites files already in `~/.huginn`. Then check the result (for example `diff -r ~/.raven ~/.huginn`, and compare any `config.toml` or `.env` that Huginn already wrote), and only then remove `~/.raven`. The old log comes along as `~/.huginn/raven.log`. Huginn writes `huginn.log` and never reads `raven.log`, so delete it or keep it for reference.
 5. For each project, move its `.raven` folder to `.huginn` the same way. Running `huginn` in a project creates `.huginn` there, so if `.huginn` already exists, use `cp -an .raven/. .huginn/`, check, then remove `.raven`; otherwise use `mv .raven .huginn`. Add `.huginn/` to that repo's `.gitignore`.
