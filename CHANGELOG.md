@@ -10,7 +10,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- Dependency updates: clap 4.6.10, walkdir 2.5.1, ignore 0.4.35, landlock 0.4.8, zip 9.8.2, anyhow 1.0.105, toml 1.2.3, and softprops/action-gh-release 3.0.4.
+
 ### Fixed
+
+- Bumped the transitive `url` crate from 2.5.8 to 2.5.9 to clear [RUSTSEC-2026-0592](https://rustsec.org/advisories/RUSTSEC-2026-0592) (stack overflow in `Url::origin()` on nested `blob:` URLs). This was failing the CI Audit job on master.
 
 ## [0.7.1] - 2026-11-10
 
