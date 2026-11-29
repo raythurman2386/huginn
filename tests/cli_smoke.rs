@@ -86,11 +86,49 @@ fn headless_without_task_errors() {
     );
 }
 
+fn spawn_canary() -> (
+    String,
+    std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    std::sync::Arc<std::sync::atomic::AtomicBool>,
+    std::thread::JoinHandle<()>,
+) {
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind canary");
+    listener.set_nonblocking(true).expect("nonblocking canary");
+    let addr = listener.local_addr().expect("canary addr");
+    let hits = Arc::new(AtomicUsize::new(0));
+    let stop = Arc::new(AtomicBool::new(false));
+    let hits_thread = hits.clone();
+    let stop_thread = stop.clone();
+    let handle = std::thread::spawn(move || {
+        let started = Instant::now();
+        while !stop_thread.load(Ordering::SeqCst) && started.elapsed() < Duration::from_secs(15) {
+            match listener.accept() {
+                Ok(_) => {
+                    hits_thread.fetch_add(1, Ordering::SeqCst);
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    (format!("http://{addr}"), hits, stop, handle)
+}
+
 #[test]
 fn headless_without_task_errors_when_grok_token_needs_refresh() {
     // Reproduces the panic when the default grok provider tried to refresh
     // a near-expiry token with reqwest::blocking inside `#[tokio::main]`.
     // The command must stay a clean usage error and must not hit the network.
+    use std::sync::atomic::Ordering;
+
+    let (issuer, hits, stop, server) = spawn_canary();
     let home = tempfile::tempdir().unwrap();
     let grok_dir = home.path().join(".grok");
     std::fs::create_dir_all(&grok_dir).unwrap();
@@ -101,7 +139,7 @@ fn headless_without_task_errors_when_grok_token_needs_refresh() {
             "key": "stale-access",
             "refresh_token": "refresh-token",
             "expires_at": past,
-            "oidc_issuer": "http://127.0.0.1:1",
+            "oidc_issuer": issuer,
             "oidc_client_id": "client-id"
         }
     });
@@ -117,6 +155,13 @@ fn headless_without_task_errors_when_grok_token_needs_refresh() {
         .env_remove("WAYLAND_DISPLAY")
         .output()
         .expect("failed to spawn huginn");
+    stop.store(true, Ordering::SeqCst);
+    let _ = server.join();
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        0,
+        "token canary must not be contacted for a no-task usage error"
+    );
     let combined = format!(
         "{}{}",
         String::from_utf8_lossy(&out.stdout),
