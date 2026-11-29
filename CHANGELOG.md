@@ -15,7 +15,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Fixed
 
 - Bumped the transitive `url` crate from 2.5.8 to 2.5.9 to clear [RUSTSEC-2026-0592](https://rustsec.org/advisories/RUSTSEC-2026-0592) (stack overflow in `Url::origin()` on nested `blob:` URLs). This was failing the CI Audit job on master.
-- Fetching a provider's live model list no longer panics when it runs inside the Tokio runtime (TUI `/model` completion, the ACP model picker, and first-run onboarding).
+- Fetching a provider's live model list no longer panics when it runs inside the Tokio runtime (TUI `/model` completion, the ACP model picker, and first-run onboarding). HTTP 401 and other fetch failures now emit a `tracing` warning with the provider, URL, and status or transport error, but not the response body. A worker-thread panic is logged as an error and still returns an empty list.
 
 ## [0.7.1] - 2026-11-10
 

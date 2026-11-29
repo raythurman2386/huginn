@@ -384,9 +384,12 @@ where
     T: Send + Default + 'static,
 {
     match tokio::runtime::Handle::try_current() {
-        Ok(_) => std::thread::spawn(f)
-            .join()
-            .unwrap_or_else(|_| T::default()),
+        Ok(_) => std::thread::spawn(f).join().unwrap_or_else(|_| {
+            tracing::error!(
+                "fetch_live_provider_models worker thread panicked; returning an empty model list"
+            );
+            T::default()
+        }),
         Err(_) => f(),
     }
 }
@@ -415,21 +418,52 @@ fn fetch_live_provider_models_http(provider: &Provider) -> Vec<String> {
         .build()
     {
         Ok(client) => client,
-        Err(_) => return Vec::new(),
+        Err(_) => {
+            tracing::warn!(
+                provider = %provider.name,
+                "failed to build HTTP client for live model list"
+            );
+            return Vec::new();
+        }
     };
 
     for url in urls {
         let req = provider.apply_auth_blocking(client.get(&url));
 
-        let Ok(resp) = req.send() else {
-            continue;
+        // Log status and transport errors only. Never log response bodies:
+        // a 401 payload can contain token-shaped fields.
+        let resp = match req.send() {
+            Ok(resp) => resp,
+            Err(err) => {
+                tracing::warn!(
+                    provider = %provider.name,
+                    url = %url,
+                    error = %err,
+                    "live model list request failed"
+                );
+                continue;
+            }
         };
         if !resp.status().is_success() {
+            tracing::warn!(
+                provider = %provider.name,
+                url = %url,
+                status = %resp.status(),
+                "live model list request failed"
+            );
             continue;
         }
 
-        let Ok(body) = resp.json::<serde_json::Value>() else {
-            continue;
+        let body = match resp.json::<serde_json::Value>() {
+            Ok(body) => body,
+            Err(_) => {
+                tracing::warn!(
+                    provider = %provider.name,
+                    url = %url,
+                    "live model list response was not valid JSON"
+                );
+                continue;
+            }
         };
 
         let mut names = Vec::new();
@@ -897,5 +931,17 @@ base_url = "http://workspace:11434/v1"
     async fn fetch_live_provider_models_does_not_panic_when_endpoint_is_down() {
         let models = fetch_live_provider_models(&test_provider("http://127.0.0.1:1/v1"));
         assert!(models.is_empty());
+    }
+
+    // A Tokio blocking-pool thread is already a safe context for
+    // `reqwest::blocking`, so this test still passes if `run_outside_tokio`
+    // is forced to run inline. It documents that the fetch remains correct
+    // on the `spawn_blocking` path. The current_thread and multi_thread
+    // tests are the ones that fail if the wrap is removed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn fetch_live_provider_models_from_inside_spawn_blocking() {
+        tokio::task::spawn_blocking(fetch_live_models_from_local_server)
+            .await
+            .expect("spawn_blocking join");
     }
 }
