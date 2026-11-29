@@ -50,42 +50,57 @@ of working around it.
 `session/new`. Tools show up as `{name}__{tool}`. No marketplace, no
 HTTP/SSE transport.
 
-The latest release tag is **0.7.1** (model picker). 0.7.0 was the rename
-from Raven. There is no `raven` alias, no `RAVEN_*` fallback, and no
-automatic move of `~/.raven`. If you are coming from 0.6.x, install
-fresh with the script below. The Ed25519 signing key is the same one as
-before.
+The latest release tag is **0.7.1** (model picker). That tag has no
+release signature yet, so the install script and `huginn self update`
+will refuse it until a signed release is published (see Install). 0.7.0
+was the rename from Raven. There is no `raven` alias, no `RAVEN_*`
+fallback, and no automatic move of `~/.raven`. If you are coming from
+0.6.x, install 0.7.0 or build from source. The Ed25519 signing key is
+the same one as before.
 
 ---
 
 ## Install
 
-**Linux / Raspberry Pi** (x86_64, aarch64, armv7; the only supported
-release platforms):
+**Linux / Raspberry Pi:** current prebuilt releases are
+`x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu` only (a
+64-bit Pi is aarch64). There is no armv7 (32-bit ARM) release binary;
+that target is source-only, if it builds. macOS code paths still compile
+(rlimits-only confinement) but there are no release builds for it.
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/raythurman2386/huginn/master/install.sh | sh
+# Signed install of 0.7.0. Pass flags after -s -- when piping.
+curl -fsSL https://raw.githubusercontent.com/raythurman2386/huginn/master/install.sh | sh -s -- --version 0.7.0
 ```
 
-The script detects your platform, downloads the latest prebuilt binary
-from GitHub Releases, verifies the SHA-256 checksum against a
-`checksums.txt` manifest that must be signed with a pinned Ed25519 key,
-and installs to `~/.cargo/bin`. A missing checksum, a missing signature,
-or a bad signature refuses the install. Optional flags on the script
-itself are `--version VERSION` (a specific release) and `--to DIR`
-(install directory, default `~/.cargo/bin`).
+The script detects your platform, downloads the named (or latest)
+prebuilt binary from GitHub Releases, verifies the SHA-256 checksum
+against a `checksums.txt` manifest that must be signed with a pinned
+Ed25519 key, and installs to `~/.cargo/bin`. A missing checksum, a
+missing signature, or a bad signature refuses the install.
+
+The current latest tag is 0.7.1, and that GitHub Release has
+`checksums.txt` but no `checksums.txt.sig`. A bare `curl … | sh`,
+`install.sh --version 0.7.1`, `huginn self update` (latest), and
+`huginn self update --version 0.7.1` will all refuse until a signed
+0.7.1 or a newer signed tag is published. Until then, install 0.7.0 as
+above, or build from source.
+
+Script options: `--version VERSION` (a specific release, default
+latest), `--to DIR` (install directory, default `~/.cargo/bin`),
+`--url URL` (artifact base URL, same as `HUGINN_RELEASE_BASE_URL`), and
+`--force` (overwrite an existing binary without prompting).
 
 Build from source with `cargo build --release` or
 `cargo install --path .` (Rust 1.88 is the MSRV; the repo pins a newer
-toolchain in `rust-toolchain.toml`). macOS code paths still compile
-(rlimits-only confinement) but there are no release builds for it.
+toolchain in `rust-toolchain.toml`).
 
 To update a binary that is already installed:
 
 ```bash
-huginn self update              # latest release
-huginn self update --version 0.7.1   # or v0.7.1
-huginn self update --rollback   # restore the previous binary from the .old backup
+huginn self update --version 0.7.0   # or v0.7.0; use this until a signed newer release exists
+huginn self update --rollback        # restore the previous binary from the .old backup
+# huginn self update                 # latest; currently 0.7.1, which has no signature and will fail
 ```
 
 Self-update uses the same signature and checksum checks, in-process,
@@ -125,9 +140,11 @@ endpoint as `[providers.<name>]` in config. See
 [docs/example.config.toml](docs/example.config.toml) and
 [docs/configuration.md](docs/configuration.md).
 
-On first run, if there is no config and you are on a TTY (and not in
-`--headless`, `--yolo`, `--acp`, or CI), Huginn walks you through provider
-and model selection.
+On first run, if stdin is a TTY, there is no config yet, and you did
+not pass `--model`, `--provider`, or `HUGINN_PROVIDER`, Huginn walks
+you through provider and model selection. `--headless` and `--yolo` are
+not special-cased; they can still start the wizard on a TTY with no
+config. `--acp` and CI usually skip it because stdin is not a TTY.
 
 ### Model picker
 
@@ -212,7 +229,7 @@ not have it.
 |---|---|
 | `huginn login` | Sign in through Grok Build (`grok login`) so the `grok` provider can use the subscription |
 | `huginn self update` | Download, verify, and install the latest (or a pinned) release |
-| `huginn self update --version <VERSION>` | Pin a release (`0.7.1` or `v0.7.1`) |
+| `huginn self update --version <VERSION>` | Pin a release (`0.7.0` or `v0.7.0`). The current latest tag, 0.7.1, has no signature and will be refused |
 | `huginn self update --rollback` | Restore the previous binary from the `.old` backup |
 | `huginn help` | Print this help, or help for a subcommand |
 
@@ -229,7 +246,7 @@ not have it.
 | `--mode <MODE>` | `agent` (default), `plan`, or `chat` |
 | `--theme <THEME>` | Color theme (built-in: `ravenwood`, `nord`, `dracula`, `solarized-dark`; `omarchy` follows the desktop palette when present) |
 | `--yolo` | Skip all confirmations and imply `--mode agent`. An explicit `--mode` overrides that implied agent mode |
-| `--system` | System-administration scope: sandbox rooted at `/`, a system OS-administration prompt, and `confirm_shell` forced on. Mutually exclusive with `--yolo` |
+| `--system` | System-administration scope: sandbox rooted at `/` and a system OS-administration prompt. `confirm_shell` stays on unless `--yolo` is also passed. `--system --yolo` is accepted as explicit autonomy. Incompatible with `--acp`, `--parallel`, and `--workspace` |
 | `--tui` | Force the TUI |
 | `--headless` | Force headless even with no task (still requires a prompt unless you are listing or exporting sessions) |
 | `--parallel <PARALLEL>...` | Run multiple focused sub-agents in parallel |
@@ -285,8 +302,13 @@ override them), then workspace `{workspace}/.huginn/config.toml`, then
 global `~/.huginn/config.toml`, then built-in defaults.
 
 `HUGINN_` is the env prefix (`HUGINN_PROVIDER`, `HUGINN_API_KEY`,
-`HUGINN_CONTEXT_WINDOW`, `HUGINN_REASONING_EFFORT`, and others
-documented in [docs/configuration.md](docs/configuration.md)).
+`HUGINN_CONTEXT_WINDOW`, `HUGINN_REASONING_EFFORT`, `HUGINN_MAX_ITER`
+for the per-run iteration budget, default 60, and others documented in
+[docs/configuration.md](docs/configuration.md)). The legacy names
+`OG_CONTEXT_WINDOW`, `OG_COMPACT_THRESHOLD`, and `OG_MAX_ITER` are
+still read as fallbacks when the `HUGINN_` var is unset. There is no
+`--max-iterations` flag; set `HUGINN_MAX_ITER` or `max_iterations` in
+config.
 
 **Global (`~/.huginn/`)**
 
@@ -304,9 +326,11 @@ documented in [docs/configuration.md](docs/configuration.md)).
 - `config.toml`: workspace overlays
 - `sessions/`: JSONL transcripts (`messages.jsonl`, `summary.json`),
   plus `debug-events.jsonl` and `last.patch`
-- `MEMORY.md`: plain Markdown project memory. The first 25KB is
-  injected into the system prompt. The `memory_update` tool can append
-  to it. Open it, edit it, or delete it.
+- `MEMORY.md`: plain Markdown project memory. Up to 8,000 characters
+  or 100 lines (whichever comes first) is injected into the system
+  prompt. Under `lean_prompt`, or a docs/verify-oriented task, that
+  budget is 3,500 characters or 50 lines. The `memory_update` tool can
+  append to it. Open it, edit it, or delete it.
 - `exports/`: default destination for `--export` / `/export`
 - `tmp/`: sandbox `TMPDIR`
 - `skills/`, `plugins/`: workspace-level skills and plugins
@@ -329,8 +353,11 @@ A seccomp filter blocks `AF_INET` / `AF_INET6` sockets for most
 subprocesses; sanctioned test runners are exempted. Resource limits
 apply on Linux and macOS. The shell tool uses a denylist, an allowlist,
 and direct-exec for safe single-binary commands. Some patterns never
-run, even under `--yolo`. `confirm_shell` is the interactive gate;
-`--system` forces it on and is mutually exclusive with `--yolo`.
+run, even under `--yolo`. `confirm_shell` is the interactive gate. It
+stays on in `--system` unless you also pass `--yolo`. `--system --yolo`
+is accepted as explicit autonomy: the sandbox is still rooted at `/`,
+and shell confirmations are off. `--system` is incompatible with
+`--acp`, `--parallel`, and `--workspace`.
 
 The harness never auto-commits. Dirty work stays in the working tree
 for you to review. Sub-agents can use a git worktree and apply a patch
@@ -377,8 +404,16 @@ The install script and `huginn self update` both:
 3. Check that the artifact's SHA-256 matches the signed manifest.
 4. Refuse the install or update if any of those steps fail.
 
-You can do the same checks by hand after downloading the three files
-from the release, plus `huginn-signing-key.pub` from the repo:
+The v0.7.1 GitHub Release includes `checksums.txt` and the x86_64 and
+aarch64 binaries, but not `checksums.txt.sig`. Those four steps
+therefore fail for 0.7.1, and for "latest" while 0.7.1 is the latest
+tag. A signed release such as 0.7.0 has the sig and verifies. Signing
+0.7.1, or publishing a newer signed tag, is a release-process step, not
+something the install script can skip.
+
+You can do the same checks by hand after downloading `checksums.txt`,
+`checksums.txt.sig`, and the artifact from a signed release, plus
+`huginn-signing-key.pub` from the repo:
 
 ```bash
 openssl pkeyutl -verify -rawin \
@@ -390,9 +425,10 @@ sha256sum -c checksums.txt
 
 `HUGINN_SIGNING_PUBLIC_KEY` can override the embedded key for
 self-update, which is a test hook, not something a normal install
-needs. `HUGINN_RELEASE_BASE_URL` can point the updater at a different
-release base. Maintainer signing scripts default to `~/.huginn/signing`
-and are not part of a user install.
+needs. `HUGINN_RELEASE_BASE_URL` (or `install.sh --url`) can point the
+installer and the updater at a different release base. Maintainer
+signing scripts default to `~/.huginn/signing` and are not part of a
+user install.
 
 ---
 

@@ -118,9 +118,10 @@ struct Cli {
     #[arg(long)]
     yolo: bool,
 
-    /// Run in system-administration scope: the sandbox is rooted at `/`, a
-    /// system OS-administration prompt is used, and `confirm_shell` is forced
-    /// on (mutually exclusive with `--yolo`).
+    /// Run in system-administration scope: the sandbox is rooted at `/` and a
+    /// system OS-administration prompt is used. `confirm_shell` stays on unless
+    /// `--yolo` is also passed (`--system --yolo` is accepted as explicit
+    /// autonomy). Incompatible with `--acp`, `--parallel`, and `--workspace`.
     #[arg(long)]
     system: bool,
 

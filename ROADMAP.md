@@ -80,7 +80,9 @@ that pass and are still the core of the binary.
   plus Agent Plugins v1.0.0 packages from `.huginn/plugins/` and
   `~/.huginn/plugins/`.
 - Repo symbol map for large workspaces, and `.huginn/MEMORY.md` injected
-  (first 25KB) with `memory_search` keyword recall.
+  (up to 8,000 characters or 100 lines, or 3,500 / 50 under
+  `lean_prompt` or a docs-oriented task) with `memory_search` keyword
+  recall.
 - Git tools are inspect-only. Sub-agents can use worktree isolation and apply
   a patch back to the parent tree. The harness never auto-commits.
 
@@ -157,10 +159,14 @@ implemented.
   The troubleshooting page documents this, but this rewrite did not include a
   live run that forces a mid-stream drop. Still an open live-verification
   item.
-- [x] **A6**: `huginn --help` and the README install snippets match the
-  current version and flags. Re-verified against `huginn --help` / `huginn
-  self update --help` / `huginn login --help` in the 0.7.x README rewrite.
-  Re-check after the next release.
+- [ ] **A6**: `huginn --help` and the README install snippets match the
+  current version and flags. Flags and help were re-checked against
+  `huginn --help` / `huginn self update --help` / `huginn login --help`.
+  The v0.7.1 GitHub Release has `checksums.txt` but no
+  `checksums.txt.sig`, so a "latest" or `--version 0.7.1` install
+  refuses. The README now documents that and points at a signed 0.7.0
+  install or a source build until a signed release is published.
+  Re-check after the next signed release.
 - [x] **F1**: This roadmap stays in a Done / Next / Non-goals shape, and
   does not describe shipped features as future work.
 - [x] **F2**: [docs/troubleshooting.md](docs/troubleshooting.md) covers
