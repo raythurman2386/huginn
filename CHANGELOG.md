@@ -11,6 +11,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Changed
 
 - Dependency updates: clap 4.6.10, walkdir 2.5.1, ignore 0.4.35, landlock 0.4.8, zip 9.8.2, anyhow 1.0.105, toml 1.2.3, and softprops/action-gh-release 3.0.4.
+- Rewrote `README.md` so it matches 0.7.x: install and signing verification, auth and providers, the model picker, commands and flags checked against `--help`, config paths under `~/.huginn`, sandbox and trust, and headless mode.
+- Rewrote `ROADMAP.md` for 0.7.x. The old 0.3 polish checklist is carried forward honestly (verified items only when actually checked). A Next and Exploring section lists Muninn integration, scheduled jobs, multimodal image input, and cleanup as candidates, not commitments.
 
 ### Fixed
 
