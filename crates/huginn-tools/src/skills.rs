@@ -315,19 +315,16 @@ pub fn load(workspace: &Path, name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{Mutex as StdMutex, MutexGuard};
-
-    /// Serializes HOME override across the discovery tests (tests run in
-    /// parallel threads in one process). Other tests use `contains`
-    /// assertions, so an empty HOME during their scan is harmless.
-    static HOME_LOCK: StdMutex<()> = StdMutex::new(());
 
     /// Run `f` with HOME pointed at an empty temp dir, so the home-dir skill
     /// scan (`~/.huginn/skills/`) contributes nothing. `discover` merges
     /// workspace + home skills, so exact-count assertions are otherwise
     /// environment-dependent (fail on any machine with real home skills).
+    ///
+    /// Uses the process-wide `huginn_testutil::home_env_lock()` so HOME
+    /// mutation cannot race with Landlock or system-memory tests.
     fn with_hermetic_home<R>(f: impl FnOnce() -> R) -> R {
-        let _guard: MutexGuard<'_, ()> = HOME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = huginn_testutil::home_env_lock();
         let tmp = tempfile::tempdir().unwrap();
         let prev = std::env::var_os("HOME");
         std::env::set_var("HOME", tmp.path());

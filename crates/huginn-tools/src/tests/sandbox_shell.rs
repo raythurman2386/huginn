@@ -623,7 +623,7 @@ fn safe_command_re_matches_known_safe_commands() {
         "ps aux",
         "timeout 10 cargo build",
         "nice cargo build",
-        "nohup cargo build &",
+        "nohup cargo build",
         "exec cargo build",
         "source .env",
         ". .env",

@@ -27,6 +27,61 @@ pub fn validate_tool_call(name: &str, raw: &str, args: &Value) -> Result<(), Str
             "Tool error: arguments for {name} exceed {MAX_ARGUMENTS_BYTES} bytes"
         ));
     }
+    validate_tool_args_schema(name, args)
+}
+
+/// Validate a parsed tool-call [`Value`] without requiring the raw JSON string.
+///
+/// Walks `args` in place to enforce [`MAX_ARGUMENTS_BYTES`] without
+/// re-serializing the JSON, then runs the same schema checks as
+/// [`validate_tool_call`].
+pub fn validate_tool_args(name: &str, args: &Value) -> Result<(), String> {
+    let mut approx_bytes = 0usize;
+    if value_exceeds_bytes(args, MAX_ARGUMENTS_BYTES, &mut approx_bytes) {
+        return Err(format!(
+            "Tool error: arguments for {name} exceed {MAX_ARGUMENTS_BYTES} bytes"
+        ));
+    }
+    validate_tool_args_schema(name, args)
+}
+
+fn value_exceeds_bytes(v: &Value, limit: usize, acc: &mut usize) -> bool {
+    let add = |acc: &mut usize, n: usize| -> bool {
+        *acc = acc.saturating_add(n);
+        *acc > limit
+    };
+    match v {
+        Value::Null => add(acc, 4),
+        Value::Bool(true) => add(acc, 4),
+        Value::Bool(false) => add(acc, 5),
+        Value::Number(_) => add(acc, 8),
+        Value::String(s) => add(acc, s.len().saturating_add(2)),
+        Value::Array(items) => {
+            if add(acc, 2) {
+                return true;
+            }
+            for item in items {
+                if value_exceeds_bytes(item, limit, acc) || add(acc, 1) {
+                    return true;
+                }
+            }
+            false
+        }
+        Value::Object(map) => {
+            if add(acc, 2) {
+                return true;
+            }
+            for (k, val) in map {
+                if add(acc, k.len().saturating_add(4)) || value_exceeds_bytes(val, limit, acc) {
+                    return true;
+                }
+            }
+            false
+        }
+    }
+}
+
+fn validate_tool_args_schema(name: &str, args: &Value) -> Result<(), String> {
     if !args.is_object() {
         return Err(format!(
             "Tool error: arguments for {name} must be a JSON object"
@@ -226,5 +281,13 @@ mod tests {
     #[test]
     fn unknown_tools_are_not_schema_checked() {
         validate_tool_call("nonexistent_tool", "{}", &json!({})).unwrap();
+    }
+
+    #[test]
+    fn validate_tool_args_rejects_oversized_without_reserializing() {
+        let big = "a".repeat(MAX_ARGUMENTS_BYTES + 1);
+        let err =
+            validate_tool_args("write_file", &json!({"path": "a.rs", "content": big})).unwrap_err();
+        assert!(err.contains("exceed"));
     }
 }

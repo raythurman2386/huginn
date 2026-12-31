@@ -849,10 +849,16 @@ async fn stream_interruption_preserves_partial_text() {
         events.push(ev);
     }
 
-    // The partial text was streamed to the user.
+    // The partial text and interruption hint were both streamed to the user.
     assert!(events
         .iter()
         .any(|e| matches!(e, AgentEvent::TextDelta(s) if s == "Partial answer")));
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::TextDelta(s) if s.contains("[stream interrupted"))),
+        "interruption hint must be streamed as TextDelta"
+    );
     // The turn finished cleanly (Done), not as an Error.
     assert!(events.iter().any(|e| matches!(e, AgentEvent::Done)));
     assert!(!events.iter().any(|e| matches!(e, AgentEvent::Error(_))));
@@ -888,9 +894,19 @@ async fn stream_error_with_no_content_still_aborts() {
         events.push(ev);
     }
 
-    assert!(events
+    let error_events: Vec<&str> = events
         .iter()
-        .any(|e| matches!(e, AgentEvent::Error(msg) if msg.contains("connection reset"))));
+        .filter_map(|e| match e {
+            AgentEvent::Error(msg) => Some(msg.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        error_events.len(),
+        1,
+        "must emit exactly one Error event, got: {error_events:?}"
+    );
+    assert!(error_events[0].contains("connection reset"));
     assert!(!events.iter().any(|e| matches!(e, AgentEvent::Done)));
     // No assistant turn was fabricated.
     assert!(!agent.messages.iter().any(|m| m.role == "assistant"

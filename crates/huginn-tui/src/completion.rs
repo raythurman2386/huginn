@@ -143,19 +143,11 @@ pub fn candidates_for(
     })
 }
 
-fn clamp_idx(s: &str, idx: usize) -> usize {
-    let mut i = idx.min(s.len());
-    while i > 0 && !s.is_char_boundary(i) {
-        i -= 1;
-    }
-    i
-}
-
 /// Apply a completion candidate to the input, returning the new input and the
 /// new cursor position (byte index).
 pub fn apply(input: &str, completion: &Completion, candidate: &str) -> (String, usize) {
-    let start = clamp_idx(input, completion.replace_start);
-    let end = clamp_idx(input, completion.replace_end).max(start);
+    let start = crate::input::clamp_char_boundary(input, completion.replace_start);
+    let end = crate::input::clamp_char_boundary(input, completion.replace_end).max(start);
     let mut out = String::with_capacity(input.len() + candidate.len());
     out.push_str(&input[..start]);
     out.push_str(candidate);

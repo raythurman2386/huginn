@@ -44,6 +44,7 @@ edition = "2021"
          }\n",
     )
     .unwrap();
+    let _home_guard = huginn_testutil::home_env_lock();
     let sb = Sandbox::new(tmp.path().to_path_buf());
     let out = sb.run_tests().expect("run_tests");
     assert!(
@@ -62,6 +63,7 @@ edition = "2021"
 
 #[test]
 fn run_lint_cargo_project_runs_clippy() {
+    let _home_guard = huginn_testutil::home_env_lock();
     let tmp = tempfile::tempdir().unwrap();
     std::fs::write(
         tmp.path().join("Cargo.toml"),
@@ -278,6 +280,7 @@ edition = "2021"
          }\n",
     )
     .unwrap();
+    let _home_guard = huginn_testutil::home_env_lock();
     let sb = Sandbox::new(tmp.path().to_path_buf());
     let out = sb.run_tests().expect("run_tests");
     assert!(

@@ -41,13 +41,16 @@ fn settings_for(workspace: &std::path::Path) -> Settings {
 }
 
 fn pinned_prompt(agent: &Agent) -> String {
-    agent
+    let mut parts: Vec<String> = agent
         .messages
         .iter()
         .take(2)
         .filter_map(|m| m.content.clone())
-        .collect::<Vec<_>>()
-        .join("\n")
+        .collect();
+    if let Some(state) = agent.volatile_state_reminder() {
+        parts.push(state);
+    }
+    parts.join("\n")
 }
 
 fn scripted(bodies: Vec<String>) -> CompletionSource {

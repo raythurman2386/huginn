@@ -15,6 +15,21 @@ use super::markdown;
 use super::status::spinner_frame;
 use super::Theme;
 
+/// Number of animation ticks a finished tool fades from `tool` to `dim`.
+pub const GLIMMER_TICKS: u64 = 50;
+
+/// Whether any tool block is actively spinning or still fading out its glimmer.
+pub fn has_active_glimmer(blocks: &[BlockKind], tick: u64) -> bool {
+    blocks.iter().any(|b| match b {
+        BlockKind::Tool(t) => {
+            t.active
+                || t.end_tick
+                    .is_some_and(|end| tick.wrapping_sub(end) <= GLIMMER_TICKS)
+        }
+        _ => false,
+    })
+}
+
 /// Render every block into display lines, returning the count of trailing
 /// lines owned by the *last* assistant block (0 if the log ends on any other
 /// kind). Mirrors `render_log_lines` but operates on the block model.
@@ -22,10 +37,21 @@ use super::Theme;
 /// `tick` drives the tool-call glimmer: the newest active tool uses
 /// `theme.tool` and a spinner; a recently finished tool fades toward dim over
 /// ~50 ticks (~1s at 60ms/frame); an older tool stays dim.
+#[cfg(test)]
 pub fn render_blocks(blocks: &[BlockKind], tick: u64, theme: Theme) -> (Vec<Line<'static>>, usize) {
+    render_blocks_with_options(blocks, tick, theme, false)
+}
+
+/// Render every block into display lines, optionally expanding finished tool
+/// previews underneath each tool call.
+pub fn render_blocks_with_options(
+    blocks: &[BlockKind],
+    tick: u64,
+    theme: Theme,
+    expand_tool_previews: bool,
+) -> (Vec<Line<'static>>, usize) {
     let mut lines = Vec::with_capacity(blocks.len().saturating_mul(2));
     let mut last_assistant_start: Option<usize> = None;
-    // The last active tool (if any) is the one that glimmers with a spinner.
     let last_active_tool = blocks
         .iter()
         .rposition(|b| matches!(b, BlockKind::Tool(t) if t.active));
@@ -40,7 +66,14 @@ pub fn render_blocks(blocks: &[BlockKind], tick: u64, theme: Theme) -> (Vec<Line
                 lines.extend(render_assistant_lines(a.text(), theme));
             }
             BlockKind::Tool(t) => {
-                push_tool(&mut lines, t, tick, last_active_tool == Some(i), theme);
+                push_tool(
+                    &mut lines,
+                    t,
+                    tick,
+                    last_active_tool == Some(i),
+                    theme,
+                    expand_tool_previews,
+                );
                 last_assistant_start = None;
             }
             BlockKind::System(s) => {
@@ -186,6 +219,7 @@ fn push_tool(
     tick: u64,
     is_last_active: bool,
     theme: Theme,
+    expand_preview: bool,
 ) {
     let style = tool_style(t, tick, is_last_active, theme);
     let label = tool_label(t);
@@ -204,9 +238,20 @@ fn push_tool(
             }
         }
     } else {
-        // Finished, or a parallel tool that is still running: one quiet row.
-        // `style` carries the glimmer fade onto the name.
         lines.push(Line::from(Span::styled(format!("· {label}"), style)));
+        if expand_preview {
+            if let Some(preview) = t.preview.as_deref() {
+                for raw_line in preview.lines().take(6) {
+                    let trimmed = raw_line.trim_end();
+                    if !trimmed.is_empty() {
+                        lines.push(Line::from(Span::styled(
+                            format!("  {trimmed}"),
+                            Style::default().fg(theme.dim),
+                        )));
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -219,7 +264,6 @@ fn push_tool(
 /// - finished within the last `GLIMMER_TICKS` → interpolate toward dim.
 /// - otherwise → dimmed.
 fn tool_style(t: &ToolBlock, tick: u64, is_last_active: bool, theme: Theme) -> Style {
-    const GLIMMER_TICKS: u64 = 50; // ~1s at 60ms/frame
     if t.active {
         if is_last_active {
             return Style::default().fg(theme.tool).add_modifier(Modifier::BOLD);
@@ -476,88 +520,141 @@ impl<'a> SpanCursor<'a> {
     }
 }
 
-/// Segment breaks shared by [`prewrap_plain`] and [`wrapped_row_count`].
-fn wrap_text(text: &str, width: usize) -> Vec<String> {
-    if text.is_empty() {
-        return vec![String::new()];
+/// Zero-allocation wrapped-row counter over a character iterator, matching
+/// [`prewrap_plain`] exactly.
+fn count_plain_rows(chars: impl Iterator<Item = char>, width: usize) -> usize {
+    let w = width.max(1);
+    let mut iter = chars.peekable();
+    if iter.peek().is_none() {
+        return 1;
     }
-    let mut out = Vec::new();
-    let mut chars = text.chars().peekable();
+    let mut rows = 0usize;
     loop {
-        let mut seg = String::new();
         let mut took = 0usize;
-        while let Some(&c) = chars.peek() {
+        let mut has_char = false;
+        while let Some(&c) = iter.peek() {
             if c == '\n' {
-                chars.next();
+                iter.next();
                 break;
             }
             let cw = c.width().unwrap_or(0);
-            // Same rule as `prewrap_plain`: overflow breaks a non-empty row,
-            // and an empty row always consumes one char.
-            if took > 0 && took + cw > width {
+            if took > 0 && took + cw > w {
                 break;
             }
-            seg.push(c);
-            chars.next();
+            iter.next();
             took += cw;
-            if took >= width {
+            has_char = true;
+            if took >= w {
                 break;
             }
         }
-        if seg.is_empty() && chars.peek().is_none() {
+        let more = iter.peek().is_some();
+        if !has_char && !more {
             break;
         }
-        out.push(seg);
-        if chars.peek().is_none() {
+        rows += 1;
+        if !more {
             break;
         }
     }
-    out
+    rows
 }
 
 /// Number of wrapped rows a single logical line occupies at `width` columns.
-/// Mirrors `prewrap_lines` (same char-count + `\n` breaks, hanging markers,
-/// and the empty-line spacer). A lone or trailing newline still adds no row.
-/// Must stay in lockstep with `prewrap_lines` or scroll math drifts.
+/// Mirrors `prewrap_lines` (same char-width + `\n` breaks, hanging markers,
+/// and the empty-line spacer) without allocating.
+#[cfg(test)]
 fn wrapped_row_count(text: &str, width: usize) -> usize {
     if let Some((prefix, _cont, body)) = classify_hanging(text) {
-        return hanging_row_count(prefix, body, width);
+        let w = width.max(1);
+        let pw = cols(prefix);
+        if pw == 0 || w <= pw {
+            return count_plain_rows(text.chars(), w);
+        }
+        return count_plain_rows(body.chars(), w - pw).max(1);
     }
-    wrap_text(text, width.max(1)).len()
+    count_plain_rows(text.chars(), width.max(1))
 }
 
-fn hanging_row_count(prefix: &str, body: &str, width: usize) -> usize {
+/// Zero-allocation wrapped-row count directly over a styled [`Line`].
+pub fn wrapped_row_count_line(line: &Line<'_>, width: usize) -> usize {
     let w = width.max(1);
-    let pw = cols(prefix);
-    if pw == 0 || w <= pw {
-        return wrap_text(&format!("{prefix}{body}"), w).len();
+    let mut chars = line.spans.iter().flat_map(|s| s.content.chars());
+    let first = chars.next();
+    let second = chars.next();
+    let is_hanging = matches!((first, second), (Some('▌' | '◇'), Some(' ')));
+    if is_hanging && w > 2 {
+        return count_plain_rows(chars, w - 2).max(1);
     }
-    // At least the marker row, even when the body itself wraps to nothing.
-    wrap_text(body, w - pw).len().max(1)
+    count_plain_rows(line.spans.iter().flat_map(|s| s.content.chars()), w)
 }
 
-/// Total wrapped-row count across all lines at `width` columns. Cached by
-/// the caller and passed to `prewrap_visible` so it need not re-walk the
-/// whole history every frame.
+/// Prefix sums of wrapped-row counts for each line in `lines` at `width`
+/// columns. `prefix[0] == 0` and `prefix[lines.len()] == total_rows`.
+pub fn row_prefix_sums(lines: &[Line<'static>], width: usize) -> Vec<usize> {
+    let w = width.max(1);
+    let mut prefix = Vec::with_capacity(lines.len().saturating_add(1));
+    prefix.push(0);
+    let mut acc = 0usize;
+    for line in lines {
+        acc += wrapped_row_count_line(line, w);
+        prefix.push(acc);
+    }
+    prefix
+}
+
+/// Total wrapped-row count across all lines at `width` columns.
+#[cfg(test)]
 pub fn total_rows(lines: &[Line<'static>], width: usize) -> usize {
-    lines
-        .iter()
-        .map(|l| {
-            let text: String = l.spans.iter().map(|s| s.content.as_ref()).collect();
-            wrapped_row_count(&text, width)
-        })
-        .sum()
+    let w = width.max(1);
+    lines.iter().map(|l| wrapped_row_count_line(l, w)).sum()
+}
+
+/// Pre-wrap only the *visible window* of `lines` using cached per-line prefix
+/// sums so locating the viewport is O(log N) and wrapping is O(viewport).
+pub fn prewrap_visible_indexed(
+    lines: &[Line<'static>],
+    row_prefix: &[usize],
+    width: usize,
+    scroll: usize,
+    viewport_h: usize,
+) -> (Vec<Line<'static>>, u16) {
+    if lines.is_empty() || viewport_h == 0 || row_prefix.len() != lines.len() + 1 {
+        return (Vec::new(), 0);
+    }
+    let total = *row_prefix.last().unwrap_or(&0);
+    let max_scroll = total.saturating_sub(viewport_h);
+    let scroll_eff = scroll.min(max_scroll);
+    let offset = max_scroll.saturating_sub(scroll_eff);
+
+    let start_idx = row_prefix
+        .partition_point(|&cum| cum <= offset)
+        .saturating_sub(1)
+        .min(lines.len().saturating_sub(1));
+    let mut rows_skipped = row_prefix[start_idx];
+    let mut out = Vec::with_capacity(viewport_h);
+    for (idx, line) in lines.iter().enumerate().skip(start_idx) {
+        let n = row_prefix[idx + 1] - row_prefix[idx];
+        let wrapped = prewrap_lines(std::slice::from_ref(line), width);
+        let start_row = offset.saturating_sub(rows_skipped);
+        rows_skipped += n;
+        for row in wrapped.into_iter().skip(start_row) {
+            if out.len() >= viewport_h {
+                break;
+            }
+            out.push(row);
+        }
+        if out.len() >= viewport_h {
+            break;
+        }
+    }
+    (out, offset as u16)
 }
 
 /// Pre-wrap only the *visible window* of `lines`, given a scroll offset (in
 /// display rows) and a viewport height. Returns the visible pre-wrapped lines
 /// and the number of rows scrolled past (the `Paragraph::scroll` offset).
-///
-/// This is the virtualization win: `total_rows` (the caller's cached sum of
-/// per-line wrapped-row counts) avoids re-walking the whole history, and only
-/// the visible slice is pre-wrapped each frame — O(viewport) plus the cost of
-/// `total_rows`. The walk before the scroll offset is O(lines-before-scroll)
-/// but cheap (row counting, no allocation); the pre-wrap itself is O(viewport).
+#[cfg(test)]
 pub fn prewrap_visible(
     lines: &[Line<'static>],
     total_rows: usize,
@@ -570,17 +667,13 @@ pub fn prewrap_visible(
     }
     let max_scroll = total_rows.saturating_sub(viewport_h);
     let scroll_eff = scroll.min(max_scroll);
-    // The Paragraph scroll offset is inverted: 0 = top, max_scroll = bottom.
     let offset = max_scroll.saturating_sub(scroll_eff);
 
-    // Walk logical lines, skipping `offset` wrapped rows, collecting up to
-    // `viewport_h` wrapped rows.
     let mut out = Vec::with_capacity(viewport_h);
     let mut rows_skipped = 0usize;
     let mut collecting = false;
     for line in lines {
-        let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
-        let n = wrapped_row_count(&text, width);
+        let n = wrapped_row_count_line(line, width);
         if !collecting {
             if rows_skipped + n <= offset {
                 rows_skipped += n;
@@ -588,7 +681,6 @@ pub fn prewrap_visible(
             }
             collecting = true;
         }
-        // Pre-wrap this line, but only keep the rows that fall in the window.
         let wrapped = prewrap_lines(std::slice::from_ref(line), width);
         let start_row = offset.saturating_sub(rows_skipped);
         rows_skipped += n;

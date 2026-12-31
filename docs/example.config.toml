@@ -75,6 +75,31 @@
 # Overridden by: HUGINN_SEARXNG_ENGINES env.
 #searxng_engines = ["google", "bing"]
 
+# --- Efficiency flags (opt-in, all default to false) ------------------------
+# Config booleans win when set; otherwise each reads its env var (1/true/yes).
+
+# Shorter system prompt (descriptions instead of command lists) and leaner
+# MEMORY.md budget (3,500 chars / 50 lines). Env: HUGINN_LEAN_PROMPT.
+#lean_prompt = false
+
+# Advertise only the core tool set plus `tool_schema`; offloaded tool schemas
+# (search_code, web_search, web_fetch, skill_search, skill_load, memory_search,
+# memory_update, run_lint) load on demand via `tool_schema`.
+# Env: HUGINN_TOOL_OFFLOAD.
+#tool_offload = false
+
+# Number only the first line and every 10th line in read_file ranges.
+# Env: HUGINN_SPARSE_LINES.
+#sparse_line_numbers = false
+
+# One-line compaction prompt instead of the structured multi-line one.
+# Env: HUGINN_SHORT_COMPACT.
+#short_compact = false
+
+# Ask `delegate_task` child sub-agents for a structured four-part handoff.
+# Env: HUGINN_SUBAGENT_HANDOFF.
+#subagent_handoff = false
+
 # ---------------------------------------------------------------------------
 # Providers
 # ---------------------------------------------------------------------------

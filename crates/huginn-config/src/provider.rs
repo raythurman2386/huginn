@@ -215,6 +215,34 @@ impl Provider {
         }
     }
 
+    /// Async version of [`Provider::refresh_grok_session`] using the native
+    /// async OIDC refresh client so Tokio workers are never blocked.
+    pub async fn refresh_grok_session_async(&mut self) -> bool {
+        if self.name != "grok" {
+            return self
+                .api_key
+                .as_deref()
+                .is_some_and(|k| !k.trim().is_empty());
+        }
+        if self
+            .api_key
+            .as_deref()
+            .is_some_and(|k| !k.trim().is_empty())
+        {
+            return true;
+        }
+        match super::grok_auth::resolve_session_async().await {
+            Ok(session) => {
+                self.api_key = Some(session.access_token);
+                if self.request_headers.is_empty() {
+                    self.request_headers = session.request_headers;
+                }
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
     /// Attach Bearer auth and any provider-specific request headers (async client).
     pub fn apply_auth(&self, mut req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
         for (name, value) in self.auth_headers() {
@@ -402,16 +430,112 @@ pub fn fetch_live_provider_models(provider: &Provider) -> Vec<String> {
     run_outside_tokio(move || fetch_live_provider_models_http(&provider))
 }
 
-fn fetch_live_provider_models_http(provider: &Provider) -> Vec<String> {
+fn live_model_urls(provider: &Provider) -> Vec<String> {
     let base = provider.base_url.trim_end_matches('/');
-    let urls = if base.contains("/v1") {
+    if base.contains("/v1") {
         vec![
             format!("{}/models", base),
             format!("{}/api/tags", base.trim_end_matches("/v1")),
         ]
     } else {
         vec![format!("{}/models", base), format!("{}/api/tags", base)]
+    }
+}
+
+fn parse_live_model_names(body: &serde_json::Value) -> Vec<String> {
+    let mut names = Vec::new();
+    if let Some(data) = body.get("data").and_then(serde_json::Value::as_array) {
+        for entry in data {
+            if let Some(id) = entry.get("id").and_then(serde_json::Value::as_str) {
+                names.push(id.to_string());
+            } else if let Some(name) = entry.get("name").and_then(serde_json::Value::as_str) {
+                names.push(name.to_string());
+            }
+        }
+    }
+    if let Some(models) = body.get("models").and_then(serde_json::Value::as_array) {
+        for entry in models {
+            if let Some(name) = entry.get("name").and_then(serde_json::Value::as_str) {
+                names.push(name.to_string());
+            }
+        }
+    }
+    if !names.is_empty() {
+        names.sort();
+        names.dedup();
+    }
+    names
+}
+
+/// Async version of [`fetch_live_provider_models`] using a native async
+/// `reqwest::Client`.
+///
+/// An empty list means the endpoint was unreachable or returned nothing.
+pub async fn fetch_live_provider_models_async(provider: &Provider) -> Vec<String> {
+    let urls = live_model_urls(provider);
+
+    let client = match reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(2))
+        .build()
+    {
+        Ok(client) => client,
+        Err(_) => {
+            tracing::warn!(
+                provider = %provider.name,
+                "failed to build HTTP client for live model list"
+            );
+            return Vec::new();
+        }
     };
+
+    for url in urls {
+        let req = provider.apply_auth(client.get(&url));
+
+        let resp = match req.send().await {
+            Ok(resp) => resp,
+            Err(err) => {
+                tracing::warn!(
+                    provider = %provider.name,
+                    url = %url,
+                    error = %err,
+                    "live model list request failed"
+                );
+                continue;
+            }
+        };
+        if !resp.status().is_success() {
+            tracing::warn!(
+                provider = %provider.name,
+                url = %url,
+                status = %resp.status(),
+                "live model list request failed"
+            );
+            continue;
+        }
+
+        let body = match resp.json::<serde_json::Value>().await {
+            Ok(body) => body,
+            Err(_) => {
+                tracing::warn!(
+                    provider = %provider.name,
+                    url = %url,
+                    "live model list response was not valid JSON"
+                );
+                continue;
+            }
+        };
+
+        let names = parse_live_model_names(&body);
+        if !names.is_empty() {
+            return names;
+        }
+    }
+
+    Vec::new()
+}
+
+fn fetch_live_provider_models_http(provider: &Provider) -> Vec<String> {
+    let urls = live_model_urls(provider);
 
     let client = match reqwest::blocking::Client::builder()
         .timeout(std::time::Duration::from_secs(2))
@@ -466,27 +590,8 @@ fn fetch_live_provider_models_http(provider: &Provider) -> Vec<String> {
             }
         };
 
-        let mut names = Vec::new();
-        if let Some(data) = body.get("data").and_then(serde_json::Value::as_array) {
-            for entry in data {
-                if let Some(id) = entry.get("id").and_then(serde_json::Value::as_str) {
-                    names.push(id.to_string());
-                } else if let Some(name) = entry.get("name").and_then(serde_json::Value::as_str) {
-                    names.push(name.to_string());
-                }
-            }
-        }
-        if let Some(models) = body.get("models").and_then(serde_json::Value::as_array) {
-            for entry in models {
-                if let Some(name) = entry.get("name").and_then(serde_json::Value::as_str) {
-                    names.push(name.to_string());
-                }
-            }
-        }
-
+        let names = parse_live_model_names(&body);
         if !names.is_empty() {
-            names.sort();
-            names.dedup();
             return names;
         }
     }
@@ -943,5 +1048,33 @@ base_url = "http://workspace:11434/v1"
         tokio::task::spawn_blocking(fetch_live_models_from_local_server)
             .await
             .expect("spawn_blocking join");
+    }
+
+    #[tokio::test]
+    async fn fetch_live_provider_models_async_reads_local_server() {
+        let (base, server) =
+            spawn_models_server(r#"{"data":[{"id":"model-b"},{"id":"model-a"},{"id":"model-a"}]}"#);
+        let models = fetch_live_provider_models_async(&test_provider(&format!("{base}/v1"))).await;
+        assert_eq!(models, vec!["model-a".to_string(), "model-b".to_string()]);
+        server.join().expect("models server");
+    }
+
+    #[tokio::test]
+    async fn fetch_live_provider_models_async_returns_empty_when_down() {
+        let models =
+            fetch_live_provider_models_async(&test_provider("http://127.0.0.1:1/v1")).await;
+        assert!(models.is_empty());
+    }
+
+    #[tokio::test]
+    async fn refresh_grok_session_async_handles_non_grok_and_existing_key() {
+        let mut ollama = Provider::builtin("ollama").unwrap();
+        assert!(!ollama.refresh_grok_session_async().await);
+        ollama.api_key = Some("sk-test".into());
+        assert!(ollama.refresh_grok_session_async().await);
+
+        let mut grok = Provider::builtin("grok").unwrap();
+        grok.api_key = Some("tok-existing".into());
+        assert!(grok.refresh_grok_session_async().await);
     }
 }

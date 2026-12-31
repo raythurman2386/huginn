@@ -1,7 +1,7 @@
 //! Tests for sandbox path resolution and workspace-scoped file operations
 //! (`read_file`, `write_file`, `search_replace`, `grep`, globs, `list_dir`).
 
-use crate::sandbox::{truncate_output, OpenFlags};
+use crate::sandbox::OpenFlags;
 use crate::{glob_segment_match, Sandbox};
 use std::io::Write;
 
@@ -450,12 +450,14 @@ fn glob_matches_question() {
 }
 
 #[test]
-fn truncate_output_is_char_safe() {
-    let s = "héllo wörld — café — naïve";
-    let out = truncate_output(s, 10);
-    assert!(out.contains("[truncated at 10 chars]"));
-    assert!(out.chars().count() > 10);
-    assert!(out.starts_with(&s.chars().take(10).collect::<String>()));
+fn present_output_is_char_safe_on_multibyte_utf8() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sb = Sandbox::new(tmp.path().to_path_buf());
+    let body = "héllo wörld — café — naïve\n".repeat(1000);
+    let out = sb.present_output("shell", body);
+    assert!(out.contains("Full output saved to"));
+    assert!(out.contains("Tail:"));
+    assert!(out.contains("naïve"));
 }
 
 #[test]
@@ -508,9 +510,10 @@ fn sparse_line_numbers_keep_the_first_and_every_tenth() {
 }
 
 #[test]
-fn truncate_output_short_unmodified() {
-    let s = "short";
-    assert_eq!(truncate_output(s, 100), s);
+fn present_output_short_unmodified() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sb = Sandbox::new(tmp.path().to_path_buf());
+    assert_eq!(sb.present_output("shell", "short".into()), "short");
 }
 
 #[test]

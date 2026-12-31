@@ -224,6 +224,47 @@ pub fn model_config_option(cfg: &huginn_config::ConfigFile, current_value: &str)
     })
 }
 
+/// Async version of [`model_config_option`] using native async `/models`
+/// fetches so ACP handlers never block Tokio workers.
+pub async fn model_config_option_async(
+    cfg: &huginn_config::ConfigFile,
+    current_value: &str,
+) -> Value {
+    let mut options: Vec<Value> = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+
+    for name in huginn_config::known_provider_names(cfg) {
+        let models = if let Some(curated) = huginn_config::curated_models(cfg, &name) {
+            curated
+        } else {
+            let provider = huginn_config::resolve_provider(cfg, Some(name.clone()));
+            let live = huginn_config::fetch_live_provider_models_async(&provider).await;
+            if live.is_empty() {
+                huginn_config::fallback_models(&name)
+            } else {
+                live
+            }
+        };
+        for model in models.into_iter().take(ACP_MAX_MODELS_PER_PROVIDER) {
+            let value = format!("{name}/{model}");
+            if seen.insert(value.clone()) {
+                options.push(json!({"value": value, "name": format!("{name} · {model}")}));
+            }
+        }
+    }
+
+    options.sort_by_key(|o| o["name"].as_str().unwrap_or_default().to_string());
+
+    json!({
+        "id": "model",
+        "name": "Model",
+        "category": "model",
+        "type": "select",
+        "currentValue": current_value,
+        "options": options
+    })
+}
+
 /// Successful JSON-RPC result.
 pub fn result_msg(id: &Value, result: Value) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "result": result})

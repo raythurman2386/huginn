@@ -26,11 +26,12 @@ pub use grok_auth::{auth_path as grok_auth_path, DEFAULT_PROXY_BASE_URL as GROK_
 pub use huginn_proto::Scope;
 pub use mcp::{merge_specs, McpConfig, McpServerConfig, McpServerSpec};
 pub use onboarding::{
-    config_paths, fallback_models, needs_onboarding, read_line_if_tty, run_onboarding, stdin_is_tty,
+    config_paths, fallback_models, needs_onboarding, read_line_if_tty, run_onboarding,
+    stdin_is_tty, DEFAULT_FALLBACK_MODELS,
 };
 pub use provider::{
-    curated_models, fetch_live_provider_models, is_known_provider, known_provider_names,
-    resolve_provider, Provider, ProviderConfig,
+    curated_models, fetch_live_provider_models, fetch_live_provider_models_async,
+    is_known_provider, known_provider_names, resolve_provider, Provider, ProviderConfig,
 };
 
 pub mod grok_auth;

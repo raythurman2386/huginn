@@ -281,11 +281,47 @@ fn update_memory_at(path: &Path, section: &str, content: &str) -> Result<String>
 const MAX_SEARCH_RESULTS: usize = 10;
 const MAX_SNIPPET_CHARS: usize = 200;
 
+/// Search workspace memory for snippets matching `query`.
+///
+/// Keyword-scans `.huginn/MEMORY.md` (the same file injected into the system
+/// prompt), scoring each line by how many of the query's tokens appear.
+/// Returns the top-scoring lines as `path:line — content` snippets, capped.
 pub fn search_memory(workspace: &Path, query: &str) -> String {
     let path = workspace.join(".huginn").join("MEMORY.md");
-    let content = match std::fs::read_to_string(&path) {
+    search_memory_at(&path, "No memory file found (.huginn/MEMORY.md).", query)
+}
+
+/// Search system-scope memory (`~/.huginn/system/MEMORY.md`, falling back to
+/// `~/.huginn/MEMORY.md`) for snippets matching `query`.
+pub fn search_system_memory(query: &str) -> String {
+    match dirs::home_dir() {
+        Some(home) => search_system_memory_from(&home, query),
+        None => "No memory file found (~/.huginn/system/MEMORY.md).".into(),
+    }
+}
+
+fn search_system_memory_from(home: &Path, query: &str) -> String {
+    let system = home.join(".huginn").join("system").join("MEMORY.md");
+    if system.exists() {
+        search_memory_at(
+            &system,
+            "No memory file found (~/.huginn/system/MEMORY.md).",
+            query,
+        )
+    } else {
+        let global = home.join(".huginn").join("MEMORY.md");
+        search_memory_at(
+            &global,
+            "No memory file found (~/.huginn/system/MEMORY.md).",
+            query,
+        )
+    }
+}
+
+fn search_memory_at(path: &Path, missing_msg: &str, query: &str) -> String {
+    let content = match std::fs::read_to_string(path) {
         Ok(c) => c,
-        Err(_) => return "No memory file found (.huginn/MEMORY.md).".into(),
+        Err(_) => return missing_msg.into(),
     };
 
     let tokens: Vec<String> = query
@@ -586,5 +622,27 @@ mod tests {
         assert!(out.contains("Use Rust for services"), "got: {out}");
         assert!(out.contains("database sharding"), "got: {out}");
         assert!(out.contains("doc_drift verify"), "got: {out}");
+    }
+
+    #[test]
+    fn search_system_memory_prefers_system_and_falls_back_to_global() {
+        let home = tempfile::tempdir().unwrap();
+        let global_dir = home.path().join(".huginn");
+        std::fs::create_dir_all(&global_dir).unwrap();
+        std::fs::write(
+            global_dir.join("MEMORY.md"),
+            "## Context\n- Global nginx note\n",
+        )
+        .unwrap();
+
+        let fallback = search_system_memory_from(home.path(), "nginx");
+        assert!(fallback.contains("Global nginx note"), "got: {fallback}");
+
+        update_system_memory_from(home.path(), "Context", "System systemd journal rule").unwrap();
+        let system = search_system_memory_from(home.path(), "systemd");
+        assert!(
+            system.contains("System systemd journal rule"),
+            "got: {system}"
+        );
     }
 }

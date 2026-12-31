@@ -39,7 +39,7 @@ fn signing_public_key() -> String {
 /// Arguments for the `huginn self update` subcommand.
 #[derive(clap::Args, Clone, Debug)]
 pub struct UpdateArgs {
-    /// Pin a specific release version (e.g. `0.5.1` or `v0.5.1`).
+    /// Pin a specific release version (e.g. `0.7.2` or `v0.7.2`).
     #[arg(long)]
     pub version: Option<String>,
 
@@ -81,20 +81,17 @@ async fn update(pinned_version: Option<&str>) -> Result<()> {
     println!("==> Version:   {version_tag}");
     println!("==> Artifact:  {artifact}");
 
-    let binary = download(&artifact_url).await?;
     let checksums = download(&checksums_url).await?;
     let signature = download(&signature_url).await?;
 
-    // Authenticity: the checksums file must verify against the pinned Ed25519
-    // public key. This proves the checksums (and therefore the binary) were
-    // produced by the huginn maintainers, not tampered with in transit.
-    if !verify_signature(&checksums, &signature, &signing_public_key()) {
-        bail!("release signature verification FAILED for checksums.txt; refusing to update");
-    }
+    // Authenticity: verify checksums.txt against the pinned Ed25519 public key
+    // and ensure the target artifact is listed before downloading the binary.
+    let expected = verify_manifest(&checksums, &signature, &signing_public_key(), &artifact)?;
     println!("==> Signature OK");
 
+    let binary = download(&artifact_url).await?;
+
     // Integrity: the binary's SHA-256 must match the signed checksums entry.
-    let expected = find_checksum(&checksums, &artifact)?;
     if !verify_checksum(&binary, &expected) {
         bail!("checksum mismatch for {artifact}; refusing to update");
     }
@@ -136,22 +133,44 @@ pub fn verify_signature(checksums_bytes: &[u8], sig_bytes: &[u8], public_key_pem
     public_key.verify(checksums_bytes, sig_bytes).is_ok()
 }
 
+/// Verify `checksums.txt` against its Ed25519 signature and return the expected
+/// SHA-256 hex digest for `artifact`.
+fn verify_manifest(
+    checksums: &[u8],
+    signature: &[u8],
+    public_key_pem: &str,
+    artifact: &str,
+) -> Result<String> {
+    if !verify_signature(checksums, signature, public_key_pem) {
+        bail!("release signature verification FAILED for checksums.txt; refusing to update");
+    }
+    find_checksum(checksums, artifact)
+}
+
 /// Atomically replace `target_path` with `new_path`, keeping a `.old` backup.
 ///
 /// The running binary is renamed aside (not overwritten) before the new one is
-/// moved into place, keeping a `.old` backup for rollback.
+/// moved into place, keeping a `.old` backup for rollback. If installing the
+/// new binary fails after backing up `target_path`, the backup is restored.
 pub fn atomic_replace(new_path: &Path, target_path: &Path) -> Result<()> {
     let backup = old_backup_path(target_path);
     if backup.exists() {
         std::fs::remove_file(&backup)
             .with_context(|| format!("failed to remove stale backup {}", backup.display()))?;
     }
-    if target_path.exists() {
+    let backed_up = if target_path.exists() {
         std::fs::rename(target_path, &backup)
             .with_context(|| format!("failed to back up {}", target_path.display()))?;
+        true
+    } else {
+        false
+    };
+    if let Err(err) = std::fs::rename(new_path, target_path) {
+        if backed_up {
+            let _ = std::fs::rename(&backup, target_path);
+        }
+        return Err(err).with_context(|| format!("failed to install {}", target_path.display()));
     }
-    std::fs::rename(new_path, target_path)
-        .with_context(|| format!("failed to install {}", target_path.display()))?;
     Ok(())
 }
 
@@ -405,5 +424,53 @@ mod tests {
 
         // Rollback with no backup fails closed.
         assert!(rollback(&target).is_err());
+    }
+
+    #[test]
+    fn atomic_replace_restores_backup_when_install_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("huginn");
+        let missing_new = dir.path().join("does-not-exist");
+        std::fs::write(&target, b"original binary").unwrap();
+
+        let err = atomic_replace(&missing_new, &target).unwrap_err();
+        assert!(
+            err.to_string().contains("failed to install"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(std::fs::read(&target).unwrap(), b"original binary");
+        assert!(!old_backup_path(&target).exists());
+    }
+
+    #[test]
+    fn verify_manifest_checks_signature_and_entry() {
+        let rng = SystemRandom::new();
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let keypair = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let pem = spki_pem(keypair.public_key().as_ref());
+        let hash = "a".repeat(64);
+        let body = format!("{hash}  huginn-0.7.2-x86_64-unknown-linux-gnu\n");
+        let sig = keypair.sign(body.as_bytes());
+
+        let expected = verify_manifest(
+            body.as_bytes(),
+            sig.as_ref(),
+            &pem,
+            "huginn-0.7.2-x86_64-unknown-linux-gnu",
+        )
+        .unwrap();
+        assert_eq!(expected, hash);
+
+        assert!(verify_manifest(
+            b"tampered",
+            sig.as_ref(),
+            &pem,
+            "huginn-0.7.2-x86_64-unknown-linux-gnu",
+        )
+        .is_err());
+
+        assert!(
+            verify_manifest(body.as_bytes(), sig.as_ref(), &pem, "huginn-0.7.2-missing").is_err()
+        );
     }
 }

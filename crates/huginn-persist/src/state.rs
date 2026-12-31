@@ -12,7 +12,7 @@
 //! The first user ask is also pinned as a `user_constraint` that `goal_set`
 //! cannot overwrite, so re-anchoring cannot erase the original ask.
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -50,7 +50,7 @@ fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
         std::fs::create_dir_all(dir)?;
     }
     let content = serde_json::to_string_pretty(value)?;
-    write_atomic(path, content.as_bytes())
+    crate::write_atomic(path, content.as_bytes())
 }
 
 /// Load the session's todo list, or an empty list if none exists.
@@ -144,25 +144,6 @@ pub fn format_todos(todos: &[TodoItem]) -> String {
 /// Render the goal as a compact block for system-prompt injection.
 pub fn format_goal(goal: &Goal) -> String {
     format!("[{}] {}", normalize_status(&goal.status), goal.description)
-}
-
-/// Atomic write via a unique temp name + rename, so a reader sees either the
-/// old or the new content, never a partial write.
-fn write_atomic(path: &Path, content: &[u8]) -> Result<()> {
-    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let unique = format!(".{}.{}.tmp", std::process::id(), n);
-    let tmp = path.with_extension(unique);
-    let write_res = std::fs::write(&tmp, content).context("write state temp");
-    if write_res.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-        return write_res;
-    }
-    let rename_res = std::fs::rename(&tmp, path).context("rename state temp");
-    if rename_res.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    rename_res
 }
 
 const CONSTRAINT_FILE: &str = "user_constraint.json";

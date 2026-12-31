@@ -23,8 +23,8 @@ use huginn_persist::session::{Session, SessionStore};
 
 use super::protocol::{
     agent_capabilities, agent_info, auth_methods, error_code, error_msg, extract_prompt_text,
-    map_event_with_kind, mode_config_option, model_config_option, permission_allowed, result_msg,
-    session_modes, session_update, tool_kind, Incoming, StopReason, AUTH_METHOD_ID,
+    map_event_with_kind, mode_config_option, model_config_option_async, permission_allowed,
+    result_msg, session_modes, session_update, tool_kind, Incoming, StopReason, AUTH_METHOD_ID,
     PROTOCOL_VERSION,
 };
 
@@ -128,22 +128,14 @@ impl AcpServer {
 ///
 /// Mode is advertised as a `category: "mode"` select so clients that ignore
 /// the legacy `modes` field (when `configOptions` is present) still get a
-/// mode picker. The live `/models` fetches use a blocking reqwest client,
-/// which panics if dropped on the async runtime — so run the whole build
-/// on a blocking thread.
+/// mode picker.
 async fn build_config_options(
     cfg: huginn_config::ConfigFile,
     current_model: String,
     current_mode: String,
 ) -> Value {
-    tokio::task::spawn_blocking(move || {
-        json!([
-            mode_config_option(&current_mode),
-            model_config_option(&cfg, &current_model)
-        ])
-    })
-    .await
-    .unwrap_or_else(|_| json!([]))
+    let model_opt = model_config_option_async(&cfg, &current_model).await;
+    json!([mode_config_option(&current_mode), model_opt])
 }
 
 fn current_model_id(settings: &Settings) -> String {
@@ -317,7 +309,7 @@ fn on_initialize(srv: &mut AcpServer, id: &Value) -> Value {
 
 fn persist_new(settings: &Settings) -> Result<(SessionStore, Session)> {
     let store = SessionStore::for_workspace(&settings.workspace)?;
-    let session = store.create(&settings.model)?;
+    let session = store.create_with_provider(&settings.provider.name, &settings.model)?;
     Ok((store, session))
 }
 
@@ -728,9 +720,11 @@ async fn apply_model_selection(srv: &mut AcpServer, sid: &str, value: &str) -> R
         huginn_agent::context::fetch_context_window(&sess.settings.provider, &sess.settings.model)
             .await;
     sess.settings.max_tokens = Settings::derived_max_tokens(sess.settings.context_window);
-    let _ = sess
-        .store
-        .update_model(&mut sess.persisted, &sess.settings.model);
+    let _ = sess.store.update_provider_and_model(
+        &mut sess.persisted,
+        &sess.settings.provider.name,
+        &sess.settings.model,
+    );
     Ok(())
 }
 
@@ -898,11 +892,20 @@ async fn run_prompt_inner(
             let store = sess.store.clone();
             let id = sess.persisted.summary.id.clone();
             let prompt = text.clone();
+            let srv_for_title = Arc::clone(&server);
+            let sid_for_title = sid.clone();
             tokio::spawn(async move {
                 if let Some(generated) =
                     huginn_agent::generate_session_title(&settings, &prompt).await
                 {
-                    let _ = store.apply_title_if_empty(&id, &generated);
+                    if store.apply_title_if_empty(&id, &generated).unwrap_or(false) {
+                        let mut srv = srv_for_title.lock().await;
+                        if let Some(sess) = srv.sessions.get_mut(&sid_for_title) {
+                            if sess.persisted.summary.title.is_empty() {
+                                sess.persisted.summary.title = generated;
+                            }
+                        }
+                    }
                 }
             });
         }
@@ -914,7 +917,7 @@ async fn run_prompt_inner(
     };
 
     let mut settings = settings;
-    if settings.provider.name == "grok" && !settings.provider.refresh_grok_session() {
+    if settings.provider.name == "grok" && !settings.provider.refresh_grok_session_async().await {
         let msg = format!(
             "No Grok session in {}. Run `huginn login` in a terminal, then send this message again.",
             huginn_config::grok_auth_path().display()
@@ -1029,6 +1032,7 @@ async fn run_prompt_inner(
                     let mut srv = server.lock().await;
                     match srv.sessions.get_mut(&sid) {
                         Some(sess) if sess.persisted.summary.title.is_empty() => {
+                            sess.persisted.summary.title = generated.clone();
                             (sess.store.clone(), sess.persisted.clone())
                         }
                         _ => continue,
@@ -1065,15 +1069,22 @@ async fn run_prompt_inner(
     }
     match finished {
         Ok(Ok(messages)) => {
-            let (store, session, prev_saver) = {
+            let (store, session, prev_saver, fallback_title) = {
                 let mut srv = server.lock().await;
                 match srv.sessions.get_mut(&sid) {
                     Some(sess) => {
                         sess.messages = messages.clone();
+                        let fallback = if sess.persisted.summary.title.is_empty() {
+                            sess.persisted.summary.title = title.clone();
+                            Some(title)
+                        } else {
+                            None
+                        };
                         (
                             sess.store.clone(),
                             sess.persisted.clone(),
                             sess.saver.take(),
+                            fallback,
                         )
                     }
                     None => return Ok(stop),
@@ -1088,7 +1099,7 @@ async fn run_prompt_inner(
             let write = tokio::task::spawn_blocking(move || {
                 let mut session = session;
                 let _ = store.save_all_messages(&session, &messages);
-                store.update_summary(&mut session, Some(title))
+                store.update_summary(&mut session, fallback_title)
             });
             let _ = write.await;
             Ok(stop)

@@ -155,15 +155,35 @@ impl Renderer {
     /// Render a fenced/indented code block (already collected as `code`).
     fn code_block(&mut self, code: &str, lang: Option<String>) {
         self.flush();
+        let is_diff = lang
+            .as_deref()
+            .is_some_and(|l| l.eq_ignore_ascii_case("diff") || l.eq_ignore_ascii_case("patch"));
         let label = lang.unwrap_or_else(|| "code".to_string());
         let gutter = Style::default().fg(self.theme.dim);
         let code_style = Style::default().fg(self.theme.tool);
         self.lines
             .push(Line::from(Span::styled(format!("┌─ {label}"), gutter)));
         for line in code.lines() {
+            let line_style = if is_diff {
+                if line.starts_with("+++") || line.starts_with("---") {
+                    Style::default()
+                        .fg(self.theme.dim)
+                        .add_modifier(Modifier::BOLD)
+                } else if line.starts_with('+') {
+                    Style::default().fg(self.theme.user)
+                } else if line.starts_with('-') {
+                    Style::default().fg(self.theme.error)
+                } else if line.starts_with("@@") {
+                    Style::default().fg(self.theme.accent)
+                } else {
+                    Style::default().fg(self.theme.fg)
+                }
+            } else {
+                code_style
+            };
             self.lines.push(Line::from(vec![
                 Span::styled("│ ", gutter),
-                Span::styled(line.to_string(), code_style),
+                Span::styled(line.to_string(), line_style),
             ]));
         }
         self.lines
@@ -544,5 +564,30 @@ mod tests {
     fn empty_input_renders_empty() {
         let lines = render("");
         assert!(lines.is_empty() || lines.iter().all(|l| l.to_string().is_empty()));
+    }
+
+    #[test]
+    fn renders_diff_code_block_with_colors() {
+        let lines = render("```diff\n@@ -1,2 +1,2 @@\n-old\n+new\n ctx\n```");
+        let hunk = lines
+            .iter()
+            .find(|l| l.to_string().contains("@@ -1,2 +1,2 @@"))
+            .expect("hunk line");
+        assert_eq!(hunk.spans[1].style.fg, Some(Theme::RAVENWOOD.accent));
+        let del = lines
+            .iter()
+            .find(|l| l.to_string().contains("-old"))
+            .expect("del line");
+        assert_eq!(del.spans[1].style.fg, Some(Theme::RAVENWOOD.error));
+        let add = lines
+            .iter()
+            .find(|l| l.to_string().contains("+new"))
+            .expect("add line");
+        assert_eq!(add.spans[1].style.fg, Some(Theme::RAVENWOOD.user));
+        let ctx = lines
+            .iter()
+            .find(|l| l.to_string().contains(" ctx"))
+            .expect("ctx line");
+        assert_eq!(ctx.spans[1].style.fg, Some(Theme::RAVENWOOD.fg));
     }
 }

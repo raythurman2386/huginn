@@ -66,6 +66,19 @@ fn validate_http_url(url: &str) -> Result<reqwest::Url> {
     }
 }
 
+fn starts_with_ascii_ci(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack.len() >= needle.len() && haystack[..needle.len()].eq_ignore_ascii_case(needle)
+}
+
+fn find_ascii_ci(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() {
+        return Some(0);
+    }
+    haystack
+        .windows(needle.len())
+        .position(|w| w.eq_ignore_ascii_case(needle))
+}
+
 /// Strip HTML tags to readable plain text (a cheap, tag-agnostic extractor).
 ///
 /// Replaces `<script>…</script>`, `<style>…</style>`, and HTML comment blocks
@@ -78,34 +91,27 @@ fn html_to_text(html: &str) -> String {
     let mut out = String::with_capacity(html.len());
     let bytes = html.as_bytes();
     let mut i = 0usize;
-    let mut skip_until = 0usize; // byte index to skip past (block close)
 
     while i < bytes.len() {
-        if i < skip_until {
-            i += 1;
-            continue;
-        }
         if bytes[i] == b'<' {
-            let rest = &html[i..];
-            let lower = rest.to_ascii_lowercase();
-            let block: Option<&str> = if lower.starts_with("<script") {
-                Some("</script>")
-            } else if lower.starts_with("<style") {
-                Some("</style>")
-            } else if lower.starts_with("<!--") {
-                Some("-->")
+            let rest_bytes = &bytes[i..];
+            let block: Option<&[u8]> = if starts_with_ascii_ci(rest_bytes, b"<script") {
+                Some(b"</script>")
+            } else if starts_with_ascii_ci(rest_bytes, b"<style") {
+                Some(b"</style>")
+            } else if rest_bytes.starts_with(b"<!--") {
+                Some(b"-->")
             } else {
                 None
             };
             if let Some(close) = block {
-                if let Some(end) = rest.find(close) {
-                    skip_until = i + end + close.len();
+                if let Some(end) = find_ascii_ci(rest_bytes, close) {
                     out.push(' ');
-                    i += 1;
+                    i += end + close.len();
                     continue;
                 }
             }
-            // Find the end of this tag and drop it.
+            let rest = &html[i..];
             match rest.find('>') {
                 Some(end) => {
                     out.push(' ');
@@ -113,15 +119,11 @@ fn html_to_text(html: &str) -> String {
                     continue;
                 }
                 None => {
-                    // Unterminated '<' — keep the rest as-is.
                     out.push_str(rest);
                     break;
                 }
             }
         }
-        // Byte-safe text pass-through: `<` is ASCII, so a multibyte UTF-8
-        // sequence can never contain one; advancing byte-by-byte over
-        // non-ASCII bytes keeps the underlying `str` slices intact.
         let start = i;
         while i < bytes.len() && bytes[i] != b'<' {
             i += 1;
@@ -746,6 +748,28 @@ mod tests {
         let text = html_to_text("<p>a    b</p><p>c</p>");
         let normalized: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
         assert_eq!(normalized, "a b c");
+    }
+
+    #[test]
+    fn html_to_text_strips_uppercase_and_mixed_case_blocks() {
+        let html = concat!(
+            "<HTML><HEAD><STYLE>body{display:none}</STYLE></HEAD>",
+            "<BODY><SCRIPT type=\"text/javascript\">secret()</SCRIPT>",
+            "<StYlE>.x{}</sTyLe><!-- hidden comment -->",
+            "<p>Visible</p></BODY></HTML>"
+        );
+        let text = html_to_text(html);
+        assert_eq!(text, "Visible");
+    }
+
+    #[test]
+    fn html_to_text_handles_many_tags_linearly() {
+        let mut html = String::with_capacity(200_000);
+        for _ in 0..10_000 {
+            html.push_str("<span>a</span>");
+        }
+        let text = html_to_text(&html);
+        assert_eq!(text.split_whitespace().count(), 10_000);
     }
 
     #[test]

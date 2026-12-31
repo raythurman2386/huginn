@@ -420,6 +420,12 @@ pub fn resolve_session() -> Result<GrokSession, GrokAuthError> {
     resolve_session_at(&auth_path())
 }
 
+/// Async version of [`resolve_session`] using a native async HTTP client for
+/// token refresh so callers on a Tokio runtime never block a worker thread.
+pub async fn resolve_session_async() -> Result<GrokSession, GrokAuthError> {
+    resolve_session_at_async(&auth_path()).await
+}
+
 /// Always exchange the refresh token, persist it, and return the new access token.
 ///
 /// Used after the chat proxy returns 401. A still-valid access token is not reused.
@@ -456,6 +462,38 @@ pub fn resolve_session_at(path: &Path) -> Result<GrokSession, GrokAuthError> {
             Err(e) => {
                 // If the access token is still within a soft window, keep going;
                 // otherwise surface the refresh failure.
+                if entry_expired(&entry) {
+                    return Err(e);
+                }
+                tracing::warn!("grok auth: refresh failed ({e}); using cached access token");
+            }
+        }
+    }
+
+    if entry.key.trim().is_empty() {
+        return Err(GrokAuthError::Empty(path.to_path_buf()));
+    }
+
+    Ok(GrokSession {
+        access_token: entry.key,
+        request_headers: client_headers(),
+    })
+}
+
+/// Same as [`resolve_session_async`] with an explicit auth file path (tests).
+pub async fn resolve_session_at_async(path: &Path) -> Result<GrokSession, GrokAuthError> {
+    let mut file = load_auth_file(path)?;
+    let (entry_key, mut entry) = select_entry(&file, path)?;
+
+    if needs_refresh(&entry) {
+        match refresh_entry_http_async(&mut entry).await {
+            Ok(()) => {
+                file.insert(entry_key.clone(), entry.clone());
+                if let Err(e) = write_auth_file(path, &file) {
+                    tracing::warn!("grok auth: refreshed token but failed to persist: {e}");
+                }
+            }
+            Err(e) => {
                 if entry_expired(&entry) {
                     return Err(e);
                 }
@@ -733,13 +771,23 @@ fn refresh_entry(entry: &mut GrokAuthEntry) -> Result<(), GrokAuthError> {
     Ok(())
 }
 
-fn refresh_entry_http(entry: &mut GrokAuthEntry) -> Result<(), GrokAuthError> {
+#[derive(Deserialize)]
+struct TokenResponse {
+    access_token: String,
+    refresh_token: Option<String>,
+    expires_in: Option<u64>,
+}
+
+fn prepare_refresh_request(
+    entry: &GrokAuthEntry,
+) -> Result<(String, String, String), GrokAuthError> {
     let refresh = entry
         .refresh_token
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .ok_or(GrokAuthError::ExpiredNoRefresh)?;
+        .ok_or(GrokAuthError::ExpiredNoRefresh)?
+        .to_string();
     let issuer = entry
         .oidc_issuer
         .as_deref()
@@ -751,9 +799,34 @@ fn refresh_entry_http(entry: &mut GrokAuthEntry) -> Result<(), GrokAuthError> {
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| GrokAuthError::Refresh("credential is missing oidc_client_id".into()))?;
-
+        .ok_or_else(|| GrokAuthError::Refresh("credential is missing oidc_client_id".into()))?
+        .to_string();
     let token_url = format!("{}/oauth2/token", issuer.trim_end_matches('/'));
+    Ok((token_url, refresh, client_id))
+}
+
+fn apply_token_response(
+    entry: &mut GrokAuthEntry,
+    tok: TokenResponse,
+) -> Result<(), GrokAuthError> {
+    if tok.access_token.trim().is_empty() {
+        return Err(GrokAuthError::Refresh(
+            "token endpoint returned an empty access_token".into(),
+        ));
+    }
+    entry.key = tok.access_token;
+    if let Some(rt) = tok.refresh_token.filter(|s| !s.trim().is_empty()) {
+        entry.refresh_token = Some(rt);
+    }
+    let expires_in = tok.expires_in.unwrap_or(21_600);
+    entry.expires_at = Some(format_rfc3339(
+        SystemTime::now() + Duration::from_secs(expires_in),
+    ));
+    Ok(())
+}
+
+fn refresh_entry_http(entry: &mut GrokAuthEntry) -> Result<(), GrokAuthError> {
+    let (token_url, refresh, client_id) = prepare_refresh_request(entry)?;
     let client = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(20))
         .build()
@@ -764,8 +837,8 @@ fn refresh_entry_http(entry: &mut GrokAuthEntry) -> Result<(), GrokAuthError> {
         .header("Content-Type", "application/x-www-form-urlencoded")
         .form(&[
             ("grant_type", "refresh_token"),
-            ("refresh_token", refresh),
-            ("client_id", client_id),
+            ("refresh_token", refresh.as_str()),
+            ("client_id", client_id.as_str()),
         ])
         .send()
         .map_err(|e| GrokAuthError::Refresh(e.to_string()))?;
@@ -775,35 +848,49 @@ fn refresh_entry_http(entry: &mut GrokAuthEntry) -> Result<(), GrokAuthError> {
         let body = resp.text().unwrap_or_default();
         return Err(GrokAuthError::Refresh(format!(
             "HTTP {status}: {}",
-            redact_error_body(&body, &[refresh])
+            redact_error_body(&body, &[&refresh])
         )));
-    }
-
-    #[derive(Deserialize)]
-    struct TokenResponse {
-        access_token: String,
-        refresh_token: Option<String>,
-        expires_in: Option<u64>,
     }
 
     let tok: TokenResponse = resp
         .json()
         .map_err(|e| GrokAuthError::Refresh(e.to_string()))?;
-    if tok.access_token.trim().is_empty() {
-        return Err(GrokAuthError::Refresh(
-            "token endpoint returned an empty access_token".into(),
-        ));
+    apply_token_response(entry, tok)
+}
+
+async fn refresh_entry_http_async(entry: &mut GrokAuthEntry) -> Result<(), GrokAuthError> {
+    let (token_url, refresh, client_id) = prepare_refresh_request(entry)?;
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(20))
+        .build()
+        .map_err(|e| GrokAuthError::Refresh(e.to_string()))?;
+
+    let resp = client
+        .post(&token_url)
+        .header("Content-Type", "application/x-www-form-urlencoded")
+        .form(&[
+            ("grant_type", "refresh_token"),
+            ("refresh_token", refresh.as_str()),
+            ("client_id", client_id.as_str()),
+        ])
+        .send()
+        .await
+        .map_err(|e| GrokAuthError::Refresh(e.to_string()))?;
+
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        return Err(GrokAuthError::Refresh(format!(
+            "HTTP {status}: {}",
+            redact_error_body(&body, &[&refresh])
+        )));
     }
 
-    entry.key = tok.access_token;
-    if let Some(rt) = tok.refresh_token.filter(|s| !s.trim().is_empty()) {
-        entry.refresh_token = Some(rt);
-    }
-    let expires_in = tok.expires_in.unwrap_or(21_600);
-    entry.expires_at = Some(format_rfc3339(
-        SystemTime::now() + Duration::from_secs(expires_in),
-    ));
-    Ok(())
+    let tok: TokenResponse = resp
+        .json()
+        .await
+        .map_err(|e| GrokAuthError::Refresh(e.to_string()))?;
+    apply_token_response(entry, tok)
 }
 
 /// Parse a subset of RFC3339 used by Grok Build (`…Z`, optional fractional secs).
@@ -1254,5 +1341,29 @@ mod tests {
             "probe hung for {:?}",
             started.elapsed()
         );
+    }
+
+    #[tokio::test]
+    async fn resolve_session_at_async_returns_cached_valid_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("auth.json");
+        let future = format_rfc3339(SystemTime::now() + Duration::from_secs(3600));
+        let body = serde_json::json!({
+            "https://auth.x.ai": {
+                "key": "tok-async-valid",
+                "expires_at": future
+            }
+        });
+        std::fs::write(&path, serde_json::to_string(&body).unwrap()).unwrap();
+        let session = resolve_session_at_async(&path).await.unwrap();
+        assert_eq!(session.access_token, "tok-async-valid");
+    }
+
+    #[tokio::test]
+    async fn resolve_session_at_async_errors_on_missing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("missing.json");
+        let err = resolve_session_at_async(&path).await.unwrap_err();
+        assert!(matches!(err, GrokAuthError::MissingFile(_)));
     }
 }

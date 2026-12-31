@@ -12,6 +12,7 @@ use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
+use crate::write_atomic;
 use huginn_config::Settings;
 use huginn_proto::ChatMessage;
 
@@ -22,6 +23,8 @@ pub struct SessionSummary {
     pub id: String,
     pub created_at: String,
     pub updated_at: String,
+    #[serde(default)]
+    pub provider: Option<String>,
     pub model: String,
     pub title: String,
 }
@@ -92,6 +95,15 @@ impl SessionStore {
 
     /// Create a new session with a collision-proof ID.
     pub fn create(&self, model: &str) -> Result<Session> {
+        self.create_inner(None, model)
+    }
+
+    /// Create a new session recording both provider name and model id.
+    pub fn create_with_provider(&self, provider: &str, model: &str) -> Result<Session> {
+        self.create_inner(Some(provider.to_string()), model)
+    }
+
+    fn create_inner(&self, provider: Option<String>, model: &str) -> Result<Session> {
         let now = now_iso();
         let id = generate_session_id(&now);
         let summary = SessionSummary {
@@ -99,6 +111,7 @@ impl SessionStore {
             id: id.clone(),
             created_at: now.clone(),
             updated_at: now,
+            provider,
             model: model.to_string(),
             title: String::new(),
         };
@@ -113,21 +126,23 @@ impl SessionStore {
 
     /// Append a single message to a session's JSONL file.
     ///
-    /// Reads the existing file, appends the new line, and writes atomically
-    /// (temp file + rename) so a crash mid-write never leaves a partial line.
+    /// Opens with `O_APPEND` (never in-place truncate), writes the serialized
+    /// line in one call, and calls `sync_data` for durability in O(1) time.
     pub fn append_message(&self, session: &Session, msg: &ChatMessage) -> Result<()> {
+        use std::io::Write;
         let path = self.session_dir(&session.summary.id).join(MESSAGES_FILE);
-        let line = serde_json::to_string(msg)?;
+        let mut line = serde_json::to_string(msg)?;
+        line.push('\n');
 
-        let mut content = if path.exists() {
-            std::fs::read(&path).context("read messages.jsonl")?
-        } else {
-            Vec::new()
-        };
-        content.extend_from_slice(line.as_bytes());
-        content.push(b'\n');
-
-        write_atomic(&path, &content)
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .context("open messages.jsonl for append")?;
+        file.write_all(line.as_bytes())
+            .context("append message to messages.jsonl")?;
+        file.sync_data().context("sync messages.jsonl")?;
+        Ok(())
     }
 
     /// Load a session by ID (reads summary + all messages).
@@ -252,6 +267,33 @@ impl SessionStore {
         session.summary.updated_at = now_iso();
         self.write_summary(&session.summary)?;
         self.log_event(session, "model_changed", model)
+    }
+
+    /// Update the session's provider name and persist the summary.
+    pub fn update_provider(&self, session: &mut Session, provider: &str) -> Result<()> {
+        session.summary.provider = Some(provider.to_string());
+        session.summary.updated_at = now_iso();
+        self.write_summary(&session.summary)?;
+        self.log_event(session, "provider_changed", provider)
+    }
+
+    /// Update both provider and model in a single summary write, so `--resume`
+    /// restores the exact provider + model pair.
+    pub fn update_provider_and_model(
+        &self,
+        session: &mut Session,
+        provider: &str,
+        model: &str,
+    ) -> Result<()> {
+        session.summary.provider = Some(provider.to_string());
+        session.summary.model = model.to_string();
+        session.summary.updated_at = now_iso();
+        self.write_summary(&session.summary)?;
+        self.log_event(
+            session,
+            "provider_model_changed",
+            &format!("{provider}/{model}"),
+        )
     }
 
     /// Persist a local-only debug event in the session directory.
@@ -495,22 +537,6 @@ fn load_messages(path: &Path) -> Result<Vec<ChatMessage>> {
         }
     }
     Ok(messages)
-}
-
-/// Write bytes to a temp file then rename (atomic on most filesystems).
-///
-/// Uses a unique temp name (`.<pid>.<counter>.tmp`) rather than a fixed
-/// `.tmp` so two concurrent writers (e.g. a running turn and a `/stop` flush)
-/// can never clobber each other's in-flight temp file. The rename is atomic,
-/// so a reader sees either the old or the new content, never a partial write.
-fn write_atomic(path: &Path, content: &[u8]) -> Result<()> {
-    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let unique = format!(".{}.{}.tmp", std::process::id(), n);
-    let tmp = path.with_extension(unique);
-    std::fs::write(&tmp, content)?;
-    std::fs::rename(&tmp, path)?;
-    Ok(())
 }
 
 pub use huginn_proto::now_iso_public;
@@ -943,6 +969,7 @@ mod tests {
             id: "test".into(),
             created_at: "2026-01-01T00:00:00".into(),
             updated_at: "2026-01-01T00:00:00".into(),
+            provider: None,
             model: "test-model".into(),
             title: String::new(),
         };
@@ -957,6 +984,7 @@ mod tests {
             id: "test".into(),
             created_at: "2026-01-01T00:00:00".into(),
             updated_at: "2026-01-01T00:00:00".into(),
+            provider: None,
             model: "test-model".into(),
             title: String::new(),
         };
@@ -971,6 +999,7 @@ mod tests {
             id: "test".into(),
             created_at: "2026-01-01T00:00:00".into(),
             updated_at: "2026-01-01T00:00:00".into(),
+            provider: None,
             model: "test-model".into(),
             title: String::new(),
         };
@@ -1129,5 +1158,42 @@ mod tests {
         // Reloading from disk reflects the new model too.
         let loaded = store.load(&session.summary.id).unwrap();
         assert_eq!(loaded.summary.model, "deepseek-v4-pro:cloud");
+    }
+
+    #[test]
+    fn provider_persists_and_deserializes_legacy_without_provider() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = SessionStore::for_workspace(tmp.path()).unwrap();
+
+        let mut session = store
+            .create_with_provider("openrouter", "x-ai/grok-4.5")
+            .unwrap();
+        assert_eq!(session.summary.provider.as_deref(), Some("openrouter"));
+        let loaded = store.load(&session.summary.id).unwrap();
+        assert_eq!(loaded.summary.provider.as_deref(), Some("openrouter"));
+        assert_eq!(loaded.summary.model, "x-ai/grok-4.5");
+
+        store
+            .update_provider_and_model(&mut session, "grok", "grok-4.7")
+            .unwrap();
+        let loaded = store.load(&session.summary.id).unwrap();
+        assert_eq!(loaded.summary.provider.as_deref(), Some("grok"));
+        assert_eq!(loaded.summary.model, "grok-4.7");
+
+        store.update_provider(&mut session, "ollama").unwrap();
+        let loaded = store.load(&session.summary.id).unwrap();
+        assert_eq!(loaded.summary.provider.as_deref(), Some("ollama"));
+
+        let legacy_json = r#"{
+            "version": 1,
+            "id": "legacy-1",
+            "created_at": "2026-01-01T00:00:00",
+            "updated_at": "2026-01-01T00:00:00",
+            "model": "qwen3:14b",
+            "title": "old"
+        }"#;
+        let parsed: SessionSummary = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(parsed.provider, None);
+        assert_eq!(parsed.model, "qwen3:14b");
     }
 }

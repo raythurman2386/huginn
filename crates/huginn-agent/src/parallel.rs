@@ -26,10 +26,13 @@ pub fn stub_delegate_task(out: impl Into<String>) {
 /// Report from a single parallel sub-agent.
 #[derive(Debug, Clone)]
 pub struct SubAgentReport {
+    /// Zero-based index of the sub-agent in the input task list.
     pub index: usize,
+    /// Final accumulated assistant text emitted by the sub-agent.
     pub text: String,
+    /// Wall-clock duration of the sub-agent run.
     pub elapsed: std::time::Duration,
-    /// "applied", "no changes", "uncommitted (preserved)", or "error: ..."
+    /// `"applied"`, `"no changes"`, `"uncommitted (preserved) → <patch>"`, or `"error: ..."`
     pub merge_status: String,
     /// Path to a recovery patch file when the sub-agent's work could not be
     /// merged but was preserved as a diff.
@@ -279,7 +282,7 @@ pub async fn run_parallel(settings: &Settings, tasks: Vec<String>) -> Result<Vec
                 .iter()
                 .map(|(i, b)| format!("sub-agent {} (branch {})", i, b))
                 .collect();
-            anyhow::bail!(
+            let summary = format!(
                 "patch apply failed for {} sub-agent(s): {}. \
                  Successful applies remain uncommitted in the working tree. \
                  Recovery patches are under `.huginn/recovery-sub-*.patch` \
@@ -288,6 +291,8 @@ pub async fn run_parallel(settings: &Settings, tasks: Vec<String>) -> Result<Vec
                 conflicted.len(),
                 names.join(", ")
             );
+            tracing::warn!("{summary}");
+            eprintln!("[parallel] warning: {summary}");
         }
     }
 
@@ -350,5 +355,18 @@ mod tests {
         assert!(md.contains("sub-agent 0"));
         assert!(md.contains("git apply .huginn/recovery-sub-0.patch"));
         assert!(md.contains("merge conflict"));
+    }
+
+    #[test]
+    fn persist_recovery_patch_writes_patch_and_index() {
+        let tmp = tempfile::tempdir().unwrap();
+        let diff = "diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -1 +1 @@\n-old\n+new\n";
+        let rel = persist_recovery_patch(tmp.path(), 2, diff, "apply failed: conflict");
+        assert_eq!(rel, ".huginn/recovery-sub-2.patch");
+        let saved = std::fs::read_to_string(tmp.path().join(&rel)).unwrap();
+        assert_eq!(saved, diff);
+        let md = std::fs::read_to_string(tmp.path().join(".huginn/RECOVERY.md")).unwrap();
+        assert!(md.contains("sub-agent 2"));
+        assert!(md.contains(".huginn/recovery-sub-2.patch"));
     }
 }

@@ -49,6 +49,20 @@ pub fn parse_custom_provider(input: &str) -> Option<(String, String)> {
     Some((name, url))
 }
 
+/// Provider-agnostic fallback model suggestions used as a final net when
+/// neither a curated list nor a live `/models` probe yields candidates.
+pub const DEFAULT_FALLBACK_MODELS: &[&str] = &[
+    "qwen3.8:latest",
+    "gemma4:latest",
+    "deepseek-v4-flash:cloud",
+    "deepseek-v4-pro:cloud",
+    "glm-5.3:cloud",
+    "glm-5.3-flash:cloud",
+    "x-ai/grok-4.7",
+    "x-ai/grok-4.6",
+    "x-ai/grok-4.5",
+];
+
 /// Curated fallback model list for a provider, used when the live endpoint
 /// probe returns nothing. Guarantees the wizard always has a starting point.
 pub fn fallback_models(provider_name: &str) -> Vec<String> {

@@ -27,6 +27,11 @@ See the [root README quick start](../README.md#quick-start) for the full flag li
 | `HUGINN_SANDBOX_NETWORK_BLOCK` | _(unset)_ | Set to `0` to skip the seccomp network block (Linux only) |
 | `HUGINN_SEARXNG_URL` | _(unset)_ | Optional self-hosted SearXNG base URL for `web_search` (e.g. `http://127.0.0.1:8080`) |
 | `HUGINN_SEARXNG_ENGINES` | _(unset)_ | Optional comma-separated SearXNG engine list (e.g. `google,bing`) |
+| `HUGINN_LEAN_PROMPT` | `false` | Opt-in: shorter system prompt and leaner `MEMORY.md` budget (3,500 chars / 50 lines) |
+| `HUGINN_TOOL_OFFLOAD` | `false` | Opt-in: advertise core tools plus `tool_schema` to load offloaded tool schemas on demand |
+| `HUGINN_SPARSE_LINES` | `false` | Opt-in: number every 10th line (plus first line) in `read_file` output |
+| `HUGINN_SHORT_COMPACT` | `false` | Opt-in: use a one-line compaction prompt instead of the structured multi-line one |
+| `HUGINN_SUBAGENT_HANDOFF` | `false` | Opt-in: ask `delegate_task` children for a four-part handoff |
 
 ### Examples
 
@@ -213,7 +218,7 @@ Layered TOML config, loaded from the workspace first (higher priority), then the
 
 | Key | Default | Meaning |
 |---|---|---|
-| `provider` | `ollama` | Active provider name (overridden by `--provider`) |
+| `provider` | `grok` | Active provider name (overridden by `--provider`) |
 | `[providers.<name>]` | _(built-in presets)_ | Named provider definitions: `base_url`, `api_key`, `default_model` |
 | `context_window` | inferred from model | Override the model's context window size (tokens) |
 | `compact_threshold` | `0.75` | Fraction of usable context at which compaction triggers |
@@ -225,6 +230,11 @@ Layered TOML config, loaded from the workspace first (higher priority), then the
 | `theme` | `omarchy` | TUI color theme. `omarchy` follows `~/.local/state/omarchy/current/theme/colors.toml` and live-updates. Presets: `ravenwood`, `nord`, `dracula`, `solarized-dark` |
 | `searxng_url` | _(unset)_ | Optional self-hosted SearXNG base URL for `web_search` (e.g. `http://127.0.0.1:8080`) |
 | `searxng_engines` | _(unset)_ | Optional SearXNG engine list (e.g. `["google", "bing"]`) |
+| `lean_prompt` | `false` | Shorter system prompt (descriptions instead of command lists) and leaner `MEMORY.md` budget |
+| `tool_offload` | `false` | Advertise only core tools plus `tool_schema`; offloaded tool schemas load on demand |
+| `sparse_line_numbers` | `false` | Number every 10th line of a `read_file` range (plus the first line) |
+| `short_compact` | `false` | Use a one-line compaction prompt instead of the structured multi-line prompt |
+| `subagent_handoff` | `false` | Ask `delegate_task` children for a structured four-part handoff |
 
 ```toml
 # .huginn/config.toml  (workspace)  or  ~/.huginn/config.toml  (global)
@@ -245,6 +255,28 @@ theme = "omarchy"
 ```
 
 CLI flags still win over config file values; env vars take precedence over the config file but lose to explicit CLI flags.
+
+---
+
+## Efficiency flags
+
+Huginn exposes five opt-in token-efficiency flags (`EfficiencyFlags`), all **off by default**. For these flags, an explicit boolean in `config.toml` wins when set; otherwise each flag reads its environment variable (`1`, `true`, or `yes` enables it):
+
+| Config key | Env var | Effect |
+|---|---|---|
+| `lean_prompt` | `HUGINN_LEAN_PROMPT` | Uses a shorter system prompt (descriptions instead of command lists) and tightens the `MEMORY.md` injection budget to 3,500 chars / 50 lines. |
+| `tool_offload` | `HUGINN_TOOL_OFFLOAD` | Advertises only the core tool set plus `tool_schema`. Offloaded tools (`search_code`, `web_search`, `web_fetch`, `skill_search`, `skill_load`, `memory_search`, `memory_update`, `run_lint`) are listed as one-line summaries in the setup message and their full JSON schemas are loaded on demand via `tool_schema`. |
+| `sparse_line_numbers` | `HUGINN_SPARSE_LINES` | Numbers only the first line and every 10th line in `read_file` ranges instead of every line. |
+| `short_compact` | `HUGINN_SHORT_COMPACT` | Uses a one-line compaction prompt instead of the structured multi-line prompt. |
+| `subagent_handoff` | `HUGINN_SUBAGENT_HANDOFF` | Asks `delegate_task` sub-agents to return a structured four-part handoff. |
+
+### `tool_schema`
+
+When `tool_offload` is enabled, Huginn advertises a `tool_schema` tool taking `{ "name": "<tool>" }`:
+
+- Pass an offloaded tool name (e.g. `"web_search"`) to retrieve its full JSON parameter schema before calling it.
+- Pass an empty string (`""`) to list the offloaded tool catalog.
+- When `tool_offload` is off, `tool_schema` is neither advertised nor accepted (all tool schemas are already in the static tool list).
 
 ---
 

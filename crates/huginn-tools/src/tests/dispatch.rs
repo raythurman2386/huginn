@@ -370,6 +370,7 @@ fn run_lint_in_full_toolset() {
 
 #[test]
 fn dispatch_run_lint_on_cargo_project() {
+    let _home_guard = huginn_testutil::home_env_lock();
     let tmp = tempfile::tempdir().unwrap();
     std::fs::write(tmp.path().join("Cargo.toml"), "[package]\n\n[workspace]\n").unwrap();
     let sb = Sandbox::new(tmp.path().canonicalize().unwrap());
@@ -390,6 +391,7 @@ fn sandbox_huginn_dir_repo_is_under_workspace() {
 
 #[test]
 fn sandbox_huginn_dir_system_is_under_home() {
+    let _guard = huginn_testutil::home_env_lock();
     let home = tempfile::tempdir().unwrap();
     let original_home = std::env::var_os("HOME");
     std::env::set_var("HOME", home.path());
@@ -407,6 +409,7 @@ fn sandbox_huginn_dir_system_is_under_home() {
 
 #[test]
 fn sandbox_huginn_dir_system_falls_back_without_home() {
+    let _guard = huginn_testutil::home_env_lock();
     let original_home = std::env::var_os("HOME");
     std::env::remove_var("HOME");
     let sb = crate::sandbox::Sandbox::with_scope(
@@ -449,5 +452,51 @@ fn dispatch_tool_schema_requires_offload() {
     assert!(
         ok.contains("run_lint") || ok.contains("parameters"),
         "offload-on should return a schema: {ok}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn dispatch_memory_search_works_in_system_scope() {
+    let _guard = huginn_testutil::home_env_lock();
+    let home = tempfile::tempdir().unwrap();
+    let original_home = std::env::var_os("HOME");
+    std::env::set_var("HOME", home.path());
+
+    let sb = crate::sandbox::Sandbox::with_scope(
+        std::path::PathBuf::from("/"),
+        huginn_config::Scope::System,
+    );
+    let update = dispatch(
+        &sb,
+        None,
+        "memory_update",
+        &serde_json::json!({
+            "section": "Context",
+            "content": "System nginx proxy runs on port 8080"
+        }),
+        false,
+        false,
+    );
+    let search = dispatch(
+        &sb,
+        None,
+        "memory_search",
+        &serde_json::json!({"query": "nginx 8080"}),
+        false,
+        false,
+    );
+
+    match original_home {
+        Some(h) => std::env::set_var("HOME", h),
+        None => std::env::remove_var("HOME"),
+    }
+
+    let update_out = update.unwrap();
+    assert!(update_out.contains("Updated memory"), "{update_out}");
+    let search_out = search.unwrap();
+    assert!(
+        search_out.contains("System nginx proxy runs on port 8080"),
+        "expected system memory match, got: {search_out}"
     );
 }

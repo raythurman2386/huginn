@@ -63,13 +63,13 @@ One binary, `huginn`. Dependencies point only downward. Do not add a crate. `del
 | `crates/huginn-testutil` | `outer_sandbox_restrictive`, `home_env_lock`. Depends only on libc. |
 | root `huginn` | `src/main.rs` (clap), `src/runner.rs`, `src/update.rs`, and `src/lib.rs` facade re-exports. |
 
-Root `src/<module>.rs` files other than `main.rs`, `runner.rs`, and `update.rs` are `pub use` facades. Public paths that benches and integration tests use stay: `huginn::agent::ChatMessage`, `huginn::tokenizer`, `huginn::context`, `huginn::repomap`, `huginn::testutil`. Session store: repo → `{workspace}/.huginn/sessions`, system → `~/.huginn/system/sessions`. Goal and todos: `.huginn/sessions/<id>/state/`; legacy `.huginn/state/` is read-only.
+Root `src/lib.rs` declares inline `pub mod` facade re-exports (keeping only `main.rs`, `runner.rs`, `update.rs`, and `lib.rs` in root `src/`). Public paths that benches and integration tests use stay: `huginn::agent::ChatMessage`, `huginn::tokenizer`, `huginn::context`, `huginn::repomap`, `huginn::testutil`. Session store: repo → `{workspace}/.huginn/sessions`, system → `~/.huginn/system/sessions`. Goal and todos: `.huginn/sessions/<id>/state/`; legacy `.huginn/state/` is read-only.
 
 ## Conventions
 
 ### Rust
 
-- **Rust 2021 edition.** Target MSRV: 1.97 (pinned in `rust-toolchain.toml`).
+- **Rust 2021 edition.** MSRV is 1.88 (`Cargo.toml`); CI/dev toolchain is pinned to 1.97 in `rust-toolchain.toml`.
 - Keep the binary small and dependency-light. Thin stdio MCP client only
   (no marketplace, no HTTP/SSE). Agent Plugins `mcp.json` is stdio-only.
   No telemetry.
@@ -157,9 +157,9 @@ When implementing a fix, **always run the real verification commands**
    share one session-long channel.
 9. **Named providers** — `Provider` bundles endpoint + auth + default model.
    Resolution: `--provider` > `HUGINN_PROVIDER` > config `provider` > builtin
-   `ollama`. `/provider` with no args lists names; unknown names must not
+   `grok`. `/provider` with no args lists names; unknown names must not
    silently become ollama. Session summary stores `model` only — resume can
-   pair a stored OpenRouter model with the default Ollama provider.
+   pair a stored OpenRouter model with the default Grok provider.
 10. **Headless plan revise** — after `[r]evise` + approve, execute the
     *revised* plan and *revised* message list (`run_plan_flow`), not the first
     proposal.

@@ -189,12 +189,12 @@ pub async fn run_plan_flow(
     task: &str,
     mcp: Option<McpHandle>,
 ) -> Result<()> {
-    let plan = plan::parse_plan(assistant_text);
+    let mut plan = plan::parse_plan(assistant_text);
     println!("\n{}", plan::format_plan(&plan));
 
     println!("── Approve? [Y]es / [n]o / [r]evise ──");
-    match resolve_approval("Approving plan")? {
-        Approval::Yes => {}
+    let exec_messages = match resolve_approval("Approving plan")? {
+        Approval::Yes => first_messages.unwrap_or_default(),
         Approval::No => {
             println!("Aborted.");
             return Ok(());
@@ -202,7 +202,7 @@ pub async fn run_plan_flow(
         Approval::Revise(feedback) => {
             let feedback_msg = format!("Revise the plan based on this feedback:\n{feedback}");
             let mut agent =
-                Agent::with_messages(settings.clone(), first_messages.clone().unwrap_or_default())?
+                Agent::with_messages(settings.clone(), first_messages.unwrap_or_default())?
                     .plan_only();
             if let Some(mcp) = mcp.clone() {
                 agent = agent.with_mcp(mcp);
@@ -218,37 +218,19 @@ pub async fn run_plan_flow(
                 save_session_messages(store, session, msgs, task)?;
             }
 
-            let revised = plan::parse_plan(&rev_text);
-            println!("\n{}", plan::format_plan(&revised));
+            plan = plan::parse_plan(&rev_text);
+            println!("\n{}", plan::format_plan(&plan));
             println!("── Approve? [Y]es / [n]o ──");
             match resolve_approval("Approving revised plan")? {
                 Approval::No | Approval::Revise(_) => {
                     println!("Aborted.");
                     return Ok(());
                 }
-                Approval::Yes => {
-                    let exec_msg = ChatMessage::plain("user", Some(plan::EXECUTE_PROMPT.into()));
-                    store.append_message(session, &exec_msg)?;
-                    let exec_messages = rev_messages.unwrap_or_default();
-                    let mut agent =
-                        Agent::with_messages(settings.clone(), exec_messages)?.with_plan(revised);
-                    if let Some(mcp) = mcp.clone() {
-                        agent = agent.with_mcp(mcp);
-                    }
-                    let (final_messages, _) =
-                        spawn_and_drain_logged(agent, plan::EXECUTE_PROMPT, Some((store, session)))
-                            .await?;
-                    if let Some(ref msgs) = final_messages {
-                        save_session_messages(store, session, msgs, "Plan execution")?;
-                    }
-                    println!();
-                    return Ok(());
-                }
+                Approval::Yes => rev_messages.unwrap_or_default(),
             }
         }
-    }
+    };
 
-    let exec_messages = first_messages.unwrap_or_default();
     let exec_msg = ChatMessage::plain("user", Some(plan::EXECUTE_PROMPT.into()));
     store.append_message(session, &exec_msg)?;
 

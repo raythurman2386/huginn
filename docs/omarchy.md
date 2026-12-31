@@ -158,7 +158,7 @@ sed 's/fill="currentColor"/fill="#111"/' "$SRC" > "$PLUGIN/assets/huginn-light.s
 ```
 
 (Hearth, a separate project, can reuse the same path art as a `currentColor`
-icon — e.g. `crates/ui/assets/icons/raven-mark.svg` in that repo.)
+icon — e.g. `crates/ui/assets/icons/huginn-mark.svg` in that repo.)
 
 ### Point the panel at a local usage updater
 

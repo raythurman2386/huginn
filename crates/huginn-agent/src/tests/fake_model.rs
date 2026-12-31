@@ -175,10 +175,110 @@ async fn blank_content_caps_after_max_attempts() {
     let events = drain(&mut rx).await;
 
     assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::TextDelta(s) if s.contains("empty replies"))),
+        "blank-cap canned fallback must be streamed as TextDelta"
+    );
+    assert!(
         events.iter().any(|e| matches!(e, AgentEvent::Done)),
         "turn must end with Done even after the blank cap"
     );
     assert_eq!(agent.blank_attempts, 3, "blank attempts should cap at 3");
+}
+
+#[test]
+fn wrap_up_body_attaches_auxiliary_effort() {
+    let tmp = tempfile::tempdir().unwrap();
+    let default_agent = Agent::new(settings_for(tmp.path())).unwrap();
+    assert!(
+        default_agent
+            .build_wrap_up_body(1024)
+            .get("reasoning_effort")
+            .is_none(),
+        "non-grok provider should omit reasoning_effort"
+    );
+
+    let mut grok_settings = settings_for(tmp.path());
+    grok_settings.provider.name = "grok".into();
+    let grok_agent = Agent::new(grok_settings).unwrap();
+    let body = grok_agent.build_wrap_up_body(1024);
+    assert_eq!(body["reasoning_effort"], json!("low"));
+}
+
+#[tokio::test]
+async fn kv_prefix_stays_byte_stable_across_turns_and_state_updates() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut settings = settings_for(tmp.path());
+    settings.session_state_dir = Some(tmp.path().join(".huginn/sessions/kv-test/state"));
+
+    let captured = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+    let captured_ref = captured.clone();
+    let mut queue = vec![
+        sse_tool_call(
+            "g1",
+            "goal_set",
+            r#"{"description":"Keep KV prefix immutable","status":"in_progress"}"#,
+        ),
+        sse_tool_call(
+            "t1",
+            "todo_write",
+            r#"{"todos":[{"content":"Verify prefix","status":"in_progress","priority":"high"}]}"#,
+        ),
+        sse_text("First turn done."),
+        sse_text("Second turn done."),
+    ]
+    .into_iter();
+
+    let source: CompletionSource = Box::new(move |req: &Value| {
+        captured_ref.lock().unwrap().push(req.clone());
+        queue
+            .next()
+            .unwrap_or_else(|| "data: [DONE]\n\n".to_string())
+    });
+
+    let mut agent = Agent::new(settings).unwrap().with_completion_source(source);
+    let sys_initial = agent.messages[0].content.clone();
+    let setup_initial = agent.messages[1].content.clone();
+
+    let (tx, mut rx) = mpsc::channel(64);
+    agent.run("turn one", tx).await.unwrap();
+    let _ = drain(&mut rx).await;
+
+    let (tx, mut rx) = mpsc::channel(64);
+    agent.run("turn two", tx).await.unwrap();
+    let _ = drain(&mut rx).await;
+
+    assert_eq!(agent.messages[0].content, sys_initial);
+    assert_eq!(agent.messages[1].content, setup_initial);
+
+    let reqs = captured.lock().unwrap();
+    assert_eq!(reqs.len(), 4);
+    let first_m0 = &reqs[0]["messages"][0];
+    let first_m1 = &reqs[0]["messages"][1];
+    for (idx, req) in reqs.iter().enumerate() {
+        assert_eq!(
+            &req["messages"][0], first_m0,
+            "messages[0] changed on request {idx}"
+        );
+        assert_eq!(
+            &req["messages"][1], first_m1,
+            "messages[1] changed on request {idx}"
+        );
+    }
+
+    let last_msgs = reqs[3]["messages"].as_array().unwrap();
+    let trailing_state = last_msgs
+        .last()
+        .and_then(|m| m.get("content"))
+        .and_then(|c| c.as_str())
+        .unwrap_or("");
+    assert!(
+        trailing_state.contains("<system-reminder>")
+            && trailing_state.contains("Keep KV prefix immutable")
+            && trailing_state.contains("Verify prefix"),
+        "volatile goal/todos should be in trailing <system-reminder>, got: {trailing_state}"
+    );
 }
 
 #[tokio::test]

@@ -204,7 +204,7 @@ mid-task. Read-only and available during planning.
 }
 ```
 
-Appends a section to `.huginn/MEMORY.md`. The first 25KB of this file is injected into the system prompt on each run.
+Appends a section to `.huginn/MEMORY.md`. Up to 8,000 characters or 100 lines (whichever comes first) is injected into the system prompt on each run — or 3,500 characters / 50 lines under `lean_prompt` or docs/verify-oriented tasks.
 
 ### `memory_search`
 

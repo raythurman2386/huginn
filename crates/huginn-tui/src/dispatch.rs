@@ -48,6 +48,8 @@ pub(super) async fn dispatch_slash_command(
         }
         "clear" => {
             state.blocks.clear();
+            state.header_present = false;
+            state.selection = None;
             state.log_dirty = true;
         }
         "stop" => {
@@ -261,9 +263,11 @@ pub(super) async fn dispatch_slash_command(
                     state.log_dirty = true;
                     return Ok(true);
                 };
-                let _ = tx.send(msg.to_string());
-                state.push_user(msg.to_string());
-                state.push_system(format!("→ steered: {msg}"));
+                if tx.send(msg.to_string()).is_ok() {
+                    state.push_user(msg.to_string());
+                } else {
+                    state.pending_late_steer = Some(msg.to_string());
+                }
                 state.log_dirty = true;
                 return Ok(true);
             }
@@ -433,23 +437,16 @@ async fn sync_model_budget(
     *compact_at = ((settings.context_window - settings.context_window / 8) as f32
         * settings.compact_threshold) as usize;
 
-    let _ = store.update_model(session, &settings.model);
+    let _ = store.update_provider_and_model(session, &settings.provider.name, &settings.model);
 
-    if let Some(BlockKind::System(b)) = state.blocks.get_mut(0) {
-        b.set_text(format!(
-            "huginn v{} · {} · {}",
-            env!("CARGO_PKG_VERSION"),
-            settings.model,
-            settings.provider.name
-        ));
-    }
-    if let Some(BlockKind::System(b)) = state.blocks.get_mut(1) {
-        b.set_text(format!(
-            "workspace {} · context {} · compact ~{}",
-            settings.workspace.display(),
-            super::fmt_tokens(settings.context_window as u64),
-            super::fmt_tokens(*compact_at as u64),
-        ));
+    if state.header_present {
+        let (h0, h1) = super::state::header_lines("huginn", settings, *compact_at);
+        if let Some(BlockKind::System(b)) = state.blocks.get_mut(0) {
+            b.set_text(h0);
+        }
+        if let Some(BlockKind::System(b)) = state.blocks.get_mut(1) {
+            b.set_text(h1);
+        }
     }
 }
 

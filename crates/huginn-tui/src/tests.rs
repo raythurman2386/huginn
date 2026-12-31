@@ -1,10 +1,33 @@
 //! Unit tests for the TUI state machine, rendering helpers, and slash-command
 //! / plan handling. Extracted from `mod.rs` so the event loop stays readable.
 
+use super::blocks::{SystemBlock, ToolBlock};
+use super::completion::candidates_for;
+use super::event::{handle_mouse_event, mouse_to_display_pos, scroll_log_by, sync_log_max_scroll};
+use super::input::{
+    delete_char_at_cursor, delete_char_before_cursor, history_recall_active, history_recall_down,
+    history_recall_up, input_box_height, input_cursor_and_scroll, input_cursor_position,
+    insert_char_at_cursor, kill_to_end, kill_to_start, kill_word_before, move_cursor_left,
+    move_cursor_right, wrapped_line_count, MAX_INPUT_BOX_HEIGHT, MAX_INPUT_CHARS,
+};
 use super::render::prewrap_lines;
+use super::selection::{
+    apply_selection_highlight, selection_text, word_bounds, DisplayPos, Selection,
+};
+use super::state::{
+    abort_current_turn, deactivate_tool, dismiss_pending_plan, format_tool_args,
+    permission_allowed_answer, plan_reply, plan_step_progress, show_plan, task_hint_line,
+    workspace_label, STOP_BTN,
+};
+use super::status::{fmt_tokens, spinner_frame, state_label, waiting_diamond};
+use super::ui::{compute_layout, draw_ui, keyhint};
 use super::*;
-use huginn_config::{ConfigFile, Provider, Scope};
+use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use huginn_agent::{AgentEvent, ChatMessage};
+use huginn_config::{ConfigFile, Mode, Provider, Scope};
 use huginn_proto::{AgentState, Approval, Goal, TodoItem};
+use ratatui::style::{Color, Style};
+use ratatui::text::{Line, Span};
 use serde_json::json;
 use std::path::Path;
 
@@ -159,8 +182,8 @@ fn input_box_height_grows_with_multiline_input() {
     let h = input_box_height(tall, 120);
     assert!(h >= 4, "multi-line input should grow the box, got {h}");
     assert!(
-        h <= MAX_INPUT_BOX_HEIGHT + 2,
-        "box height should be capped at MAX_INPUT_BOX_HEIGHT + borders, got {h}"
+        h <= MAX_INPUT_BOX_HEIGHT,
+        "box height should be capped at MAX_INPUT_BOX_HEIGHT, got {h}"
     );
 }
 
@@ -169,7 +192,7 @@ fn input_box_height_caps_at_max() {
     // A very long single-line input should not grow the box past the cap.
     let long = "x".repeat(1000);
     let h = input_box_height(&long, 40);
-    assert_eq!(h, MAX_INPUT_BOX_HEIGHT + 2, "box should cap at max height");
+    assert_eq!(h, MAX_INPUT_BOX_HEIGHT, "box should cap at max height");
 }
 
 #[test]
@@ -509,8 +532,10 @@ fn mouse_to_display_pos_inside_adjusts_for_border() {
 fn dummy_state() -> TuiState {
     TuiState {
         blocks: Vec::new(),
+        header_present: true,
         log_dirty: false,
         cached_log_lines: Vec::new(),
+        log_row_prefix: vec![0],
         log_total_rows: 0,
         log_width: 0,
         log_gen: 0,
@@ -518,6 +543,8 @@ fn dummy_state() -> TuiState {
         last_assistant_lines: 0,
         stream_patch: false,
         cached_est_tokens: 0,
+        cached_task_hint: String::new(),
+        expand_tool_previews: false,
         messages_dirty: false,
         input_dirty: false,
         input: String::new(),
@@ -1406,8 +1433,15 @@ async fn steer_running_turn_queues_without_aborting() {
         state
             .blocks
             .iter()
-            .any(|b| matches!(b, BlockKind::System(s) if s.text().contains("→ steered:"))),
-        "should confirm the steer"
+            .any(|b| matches!(b, BlockKind::User(u) if u.text() == "use a token store")),
+        "should push the steered user message"
+    );
+    assert!(
+        state
+            .blocks
+            .iter()
+            .all(|b| !matches!(b, BlockKind::System(s) if s.text().contains("→ steered:"))),
+        "must not duplicate the steered system line (AgentEvent::Steered emits it)"
     );
     assert_eq!(
         steer_rx.try_recv().ok().as_deref(),
@@ -2396,5 +2430,307 @@ fn recompute_completion_clears_dismissal_when_input_shrinks() {
     assert!(
         state.completion.is_some(),
         "popup reopens after shrinking below the dismissal point"
+    );
+}
+
+// ── Hardening & TestBackend frame tests ──────────────────────────────────
+
+fn buffer_text(buf: &ratatui::buffer::Buffer) -> String {
+    let area = buf.area;
+    let mut out = String::new();
+    for y in area.top()..area.bottom() {
+        for x in area.left()..area.right() {
+            out.push_str(buf[(x, y)].symbol());
+        }
+        out.push('\n');
+    }
+    out
+}
+
+#[test]
+fn draw_ui_renders_normal_and_narrow_widths_without_panic() {
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let settings = test_settings(tmp.path());
+    for (w, h) in [(80, 24), (40, 12), (20, 10), (12, 8)] {
+        let mut state = TuiState::new(&settings, "huginn", 100_000);
+        state.push_user("hello wide 你好 world");
+        state.push_assistant("response text");
+        let (rendered, tail) = render::render_blocks(&state.blocks, 0, state.theme);
+        state.cached_log_lines = rendered;
+        state.last_assistant_lines = tail;
+        state.log_gen = 1;
+
+        let backend = TestBackend::new(w, h);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|f| draw_ui(f, "huginn", &settings, &mut state))
+            .unwrap();
+        let text = buffer_text(terminal.backend().buffer());
+        assert!(
+            text.contains("huginn"),
+            "width {w}x{h} should render header"
+        );
+    }
+}
+
+#[test]
+fn draw_ui_renders_model_picker_and_completion_overlays() {
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let settings = test_settings(tmp.path());
+    let mut state = TuiState::new(&settings, "huginn", 100_000);
+    state.open_model_picker(&ConfigFile::default(), "ollama", "gemma4:latest");
+
+    let backend = TestBackend::new(80, 24);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal
+        .draw(|f| draw_ui(f, "huginn", &settings, &mut state))
+        .unwrap();
+    let text = buffer_text(terminal.backend().buffer());
+    assert!(text.contains("model"), "model picker title should render");
+    assert!(text.contains("filter"), "model picker filter should render");
+
+    state.close_model_picker();
+    state.input = "/th".into();
+    state.recompute_completion(&no_arg_candidates);
+    terminal
+        .draw(|f| draw_ui(f, "huginn", &settings, &mut state))
+        .unwrap();
+    let text = buffer_text(terminal.backend().buffer());
+    assert!(
+        text.contains("/theme"),
+        "completion popup should render /theme"
+    );
+}
+
+#[test]
+fn draw_ui_scrolled_state_shows_unread_indicator_and_plan_panel() {
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let settings = test_settings(tmp.path());
+    let mut state = TuiState::new(&settings, "huginn", 100_000);
+    state.cached_log_lines = (0..40).map(|i| Line::from(format!("line {i}"))).collect();
+    state.log_gen = 1;
+    state.scroll = 5;
+    state.auto_scroll = false;
+    state.plan_pending = true;
+    state.plan_preview = (1..=12).map(|i| format!("{i}. step {i}")).collect();
+    state.plan_scroll = 99;
+
+    let backend = TestBackend::new(80, 24);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal
+        .draw(|f| draw_ui(f, "huginn", &settings, &mut state))
+        .unwrap();
+    let text = buffer_text(terminal.backend().buffer());
+    assert!(
+        text.contains("↓ 5 lines · End"),
+        "scrolled state should show bottom indicator: {text}"
+    );
+    assert!(text.contains("plan"), "plan panel should render");
+    assert!(
+        (state.plan_scroll as usize) < state.plan_total_lines(),
+        "plan_scroll should be clamped on draw"
+    );
+}
+
+#[test]
+fn stop_button_click_uses_layout_status_row_with_footer_and_completion() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = SessionStore::for_workspace(tmp.path()).unwrap();
+    let mut session = store.create("gemma4:latest").unwrap();
+    let mut state = dummy_state();
+    state.running = true;
+    state.input = "/he".into();
+    state.recompute_completion(&no_arg_candidates);
+
+    let size = Rect::new(0, 0, 80, 24);
+    let chunks = compute_layout(size, &state);
+    let status_rect = chunks[3];
+    let log_rect = chunks[1];
+
+    let click = MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: status_rect.right() - 2,
+        row: status_rect.y,
+        modifiers: KeyModifiers::NONE,
+    };
+    handle_mouse_event(&click, &mut state, size, log_rect, &store, &mut session);
+    assert!(
+        !state.running,
+        "clicking [stop] on chunks[3].y must stop turn"
+    );
+}
+
+#[test]
+fn mouse_to_display_pos_excludes_bottom_border_row() {
+    let rect = Rect::new(0, 1, 80, 20);
+    let on_border = MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: 5,
+        row: rect.bottom() - 1,
+        modifiers: KeyModifiers::NONE,
+    };
+    assert!(mouse_to_display_pos(&on_border, rect).is_none());
+    let above_border = MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: 5,
+        row: rect.bottom() - 2,
+        modifiers: KeyModifiers::NONE,
+    };
+    assert!(mouse_to_display_pos(&above_border, rect).is_some());
+}
+
+#[test]
+fn scroll_log_by_clears_active_selection() {
+    let mut state = dummy_state();
+    state.log_max_scroll = 50;
+    state.selection = Some(Selection::new(
+        DisplayPos { row: 0, col: 0 },
+        DisplayPos { row: 0, col: 5 },
+    ));
+    scroll_log_by(&mut state, 3);
+    assert!(
+        state.selection.is_none(),
+        "scrolling must invalidate selection"
+    );
+}
+
+#[test]
+fn wide_char_selection_uses_display_columns() {
+    // 'a' (col 0..1), '你' (col 1..3), '好' (col 3..5), 'b' (col 5..6)
+    let lines = mk_lines(&["a你好b"]);
+    let sel = Selection::new(DisplayPos { row: 0, col: 1 }, DisplayPos { row: 0, col: 5 });
+    assert_eq!(selection_text(&lines, sel), "你好");
+
+    let sel_b = Selection::new(DisplayPos { row: 0, col: 5 }, DisplayPos { row: 0, col: 6 });
+    assert_eq!(selection_text(&lines, sel_b), "b");
+
+    let highlighted = apply_selection_highlight(lines.clone(), Some(sel), Theme::RAVENWOOD);
+    assert_eq!(highlighted[0].spans.len(), 3);
+    assert_eq!(highlighted[0].spans[0].content, "a");
+    assert_eq!(highlighted[0].spans[1].content, "你好");
+    assert_eq!(
+        highlighted[0].spans[1].style.bg,
+        Some(Theme::RAVENWOOD.select_bg)
+    );
+    assert_eq!(highlighted[0].spans[2].content, "b");
+
+    let word_lines = mk_lines(&["hi 你好 world"]);
+    // "hi " is cols 0..3, "你好" is cols 3..7
+    let wb = word_bounds(&word_lines, DisplayPos { row: 0, col: 4 }).unwrap();
+    assert_eq!(wb.start.col, 3);
+    assert_eq!(wb.end.col, 7);
+    assert_eq!(selection_text(&word_lines, wb), "你好");
+}
+
+#[test]
+fn readline_editing_helpers_work_on_utf8() {
+    let mut s = "hello world café".to_string();
+    let mut cur = s.len();
+    kill_word_before(&mut s, &mut cur);
+    assert_eq!(s, "hello world ");
+    assert_eq!(cur, s.len());
+
+    cur = 6;
+    delete_char_at_cursor(&mut s, &mut cur);
+    assert_eq!(s, "hello orld ");
+
+    kill_to_end(&mut s, &mut cur);
+    assert_eq!(s, "hello ");
+
+    s = "foo bar".to_string();
+    cur = 4;
+    kill_to_start(&mut s, &mut cur);
+    assert_eq!(s, "bar");
+    assert_eq!(cur, 0);
+}
+
+#[test]
+fn input_cursor_and_scroll_scrolls_when_exceeding_box_height() {
+    let rect = Rect::new(0, 10, 20, MAX_INPUT_BOX_HEIGHT);
+    let long = "line\n".repeat(25);
+    let ((_x, y), scroll) = input_cursor_and_scroll(&long, "❯ ", long.len(), rect);
+    assert!(scroll > 0, "long input must scroll vertically");
+    assert!(y < rect.bottom() - 1, "cursor y must stay inside borders");
+}
+
+#[tokio::test]
+async fn clear_then_model_switch_does_not_clobber_post_clear_blocks() {
+    if skip_if_outer_sandbox() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let store = SessionStore::for_workspace(tmp.path()).unwrap();
+    let mut session = store.create("gemma4:latest").unwrap();
+    let mut settings = test_settings(tmp.path());
+    settings.provider.base_url = "http://127.0.0.1:1/v1".into();
+    let mut compact_at = 100_000;
+    let mut state = TuiState::new(&settings, "huginn", compact_at);
+
+    let pc_clear = commands::parse("/clear").unwrap();
+    dispatch::dispatch_slash_command(
+        &mut state,
+        &pc_clear,
+        &mut settings,
+        &store,
+        &mut session,
+        &mut compact_at,
+        &ConfigFile::default(),
+    )
+    .await
+    .unwrap();
+    assert!(!state.header_present);
+    state.push_system("user-visible note 1");
+    state.push_system("user-visible note 2");
+
+    let pc_model = commands::parse("/model qwen3.8:latest").unwrap();
+    dispatch::dispatch_slash_command(
+        &mut state,
+        &pc_model,
+        &mut settings,
+        &store,
+        &mut session,
+        &mut compact_at,
+        &ConfigFile::default(),
+    )
+    .await
+    .unwrap();
+
+    match &state.blocks[0] {
+        BlockKind::System(b) => assert_eq!(b.text(), "user-visible note 1"),
+        _ => panic!("block 0 should stay intact"),
+    }
+    match &state.blocks[1] {
+        BlockKind::System(b) => assert_eq!(b.text(), "user-visible note 2"),
+        _ => panic!("block 1 should stay intact"),
+    }
+}
+
+#[test]
+fn glimmer_active_tracks_finished_tool_fade_and_expanded_previews() {
+    let mut tb = ToolBlock::start("read_file", "⇢ read_file(a)".into());
+    tb.active = false;
+    tb.end_tick = Some(10);
+    tb.set_preview("line one\nline two");
+    let blocks = vec![BlockKind::Tool(tb)];
+
+    assert!(render::has_active_glimmer(&blocks, 20));
+    assert!(render::has_active_glimmer(&blocks, 60));
+    assert!(!render::has_active_glimmer(&blocks, 61));
+
+    let (collapsed, _) = render::render_blocks_with_options(&blocks, 100, Theme::RAVENWOOD, false);
+    let (expanded, _) = render::render_blocks_with_options(&blocks, 100, Theme::RAVENWOOD, true);
+    assert_eq!(collapsed.len(), 1);
+    assert!(
+        expanded.len() > 1,
+        "expanded previews should render preview lines"
     );
 }

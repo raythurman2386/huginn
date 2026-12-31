@@ -257,6 +257,10 @@ enum CompactionOutcome {
     /// Soft-pruning alone brought us under the limit; no summarization needed.
     /// Carries `(before, after)` token estimates.
     PrunedOnly(usize, usize),
+    /// Observation masking (microcompaction) of stale tool outputs brought us
+    /// under the limit; no LLM summarization round-trip needed.
+    /// Carries `(before, after, masked_count)`.
+    Microcompacted(usize, usize, usize),
     /// The middle region needs summarizing before assembly.
     NeedsSummary(CompactionPlan),
 }
@@ -295,6 +299,17 @@ fn prepare_compaction(
     let after_prune = calibrated_tokens(messages, calib);
     if after_prune <= soft_limit {
         return CompactionOutcome::PrunedOnly(before, after_prune);
+    }
+
+    // Step 2: Microcompaction (observation masking) — collapse bulky stale
+    // tool outputs outside the recent window into concise stubs while
+    // preserving tool_call_id and pair invariants.
+    let masked = microcompact_tool_outputs(messages, 3);
+    if masked > 0 {
+        let after_mask = calibrated_tokens(messages, calib);
+        if after_mask <= soft_limit {
+            return CompactionOutcome::Microcompacted(before, after_mask, masked);
+        }
     }
 
     // Trailing budget: ~40% of (context_window - output_reserve)
@@ -632,6 +647,11 @@ pub async fn compact_if_needed_llm(
             after_tokens: after,
             note: "pruned old tool results".into(),
         }),
+        CompactionOutcome::Microcompacted(before, after, count) => Some(CompactionReport {
+            before_tokens: before,
+            after_tokens: after,
+            note: format!("masked {count} stale tool output(s)"),
+        }),
         CompactionOutcome::NeedsSummary(plan) => {
             // Clone the middle so the extractive fallback still has it if the
             // LLM summarizer returns `None`.
@@ -794,6 +814,75 @@ fn prune_tool_results(messages: &mut [ChatMessage], keep_turns: usize) {
             }
         }
     }
+}
+
+/// Observation masking (microcompaction): replace bulky stale tool outputs
+/// outside the last `keep_recent` tool messages with concise stubs while
+/// preserving `tool_call_id` and assistant/tool pairing.
+///
+/// Returns the number of tool messages masked.
+pub(crate) fn microcompact_tool_outputs(messages: &mut [ChatMessage], keep_recent: usize) -> usize {
+    const MASK_THRESHOLD: usize = 400;
+    const MASK_PREFIX: &str = "[omitted stale tool output:";
+
+    let floor = pinned_prefix_len(messages);
+
+    let mut tool_count = 0usize;
+    let mut boundary = messages.len();
+    for i in (floor..messages.len()).rev() {
+        if messages[i].role == "tool" {
+            tool_count += 1;
+            if tool_count >= keep_recent {
+                boundary = i;
+                break;
+            }
+        }
+    }
+    if boundary <= floor {
+        return 0;
+    }
+
+    let mut call_meta: std::collections::HashMap<String, (String, Option<String>)> =
+        std::collections::HashMap::new();
+    for msg in messages.iter().take(boundary) {
+        if let Some(tcs) = &msg.tool_calls {
+            for tc in tcs {
+                let detail = json_str_field(&tc.function.arguments, "path")
+                    .or_else(|| json_str_field(&tc.function.arguments, "command"))
+                    .map(|s| truncate(&s, 60));
+                call_meta.insert(tc.id.clone(), (tc.function.name.clone(), detail));
+            }
+        }
+    }
+
+    let mut masked = 0usize;
+    for msg in messages.iter_mut().take(boundary).skip(floor) {
+        if msg.role != "tool" {
+            continue;
+        }
+        let Some(content) = msg.content.as_mut() else {
+            continue;
+        };
+        if content.starts_with(MASK_PREFIX) {
+            continue;
+        }
+        let char_count = content.chars().count();
+        if char_count <= MASK_THRESHOLD {
+            continue;
+        }
+        let exit = first_exit_token(content).map(str::to_string);
+        let label = match msg.tool_call_id.as_deref().and_then(|id| call_meta.get(id)) {
+            Some((name, Some(detail))) => format!("{name}({detail})"),
+            Some((name, None)) => name.clone(),
+            None => "tool".to_string(),
+        };
+        let exit_suffix = exit.map(|e| format!(" {e}")).unwrap_or_default();
+        *content = format!(
+            "{MASK_PREFIX} {label}{exit_suffix}, {char_count} chars — re-run tool if needed]"
+        );
+        masked += 1;
+    }
+    masked
 }
 #[cfg(test)]
 mod tests {
@@ -1447,5 +1536,111 @@ mod tests {
             "note should surface what was kept: {}",
             report.note
         );
+    }
+
+    #[test]
+    fn microcompact_masks_stale_bulky_tool_outputs_and_preserves_recent() {
+        let big = "line of output\n".repeat(120);
+        let mut msgs = vec![
+            msg("system", "sys"),
+            msg_with_tools(
+                "assistant",
+                "",
+                vec![tool_call("c1", "read_file", r#"{"path":"src/a.rs"}"#)],
+            ),
+            tool_msg("c1", &big),
+            msg_with_tools("assistant", "", vec![tool_call("c2", "run_tests", "{}")]),
+            tool_msg("c2", &format!("--- run_tests (cargo) exit=0 ---\n{big}")),
+            msg_with_tools(
+                "assistant",
+                "",
+                vec![tool_call("c3", "read_file", r#"{"path":"src/b.rs"}"#)],
+            ),
+            tool_msg("c3", "small ok"),
+            msg_with_tools(
+                "assistant",
+                "",
+                vec![tool_call("c4", "read_file", r#"{"path":"src/c.rs"}"#)],
+            ),
+            tool_msg("c4", &big),
+        ];
+
+        let count = microcompact_tool_outputs(&mut msgs, 2);
+        assert_eq!(count, 2);
+
+        let c1 = msgs
+            .iter()
+            .find(|m| m.tool_call_id.as_deref() == Some("c1"))
+            .unwrap();
+        let c1_text = c1.content.as_deref().unwrap();
+        assert!(c1_text.starts_with("[omitted stale tool output: read_file(src/a.rs)"));
+
+        let c2 = msgs
+            .iter()
+            .find(|m| m.tool_call_id.as_deref() == Some("c2"))
+            .unwrap();
+        let c2_text = c2.content.as_deref().unwrap();
+        assert!(c2_text.contains("run_tests exit=0"));
+
+        let c3 = msgs
+            .iter()
+            .find(|m| m.tool_call_id.as_deref() == Some("c3"))
+            .unwrap();
+        assert_eq!(c3.content.as_deref(), Some("small ok"));
+
+        let c4 = msgs
+            .iter()
+            .find(|m| m.tool_call_id.as_deref() == Some("c4"))
+            .unwrap();
+        assert_eq!(c4.content.as_deref(), Some(big.as_str()));
+
+        assert_eq!(
+            microcompact_tool_outputs(&mut msgs, 2),
+            0,
+            "microcompaction must be idempotent"
+        );
+    }
+
+    #[tokio::test]
+    async fn microcompaction_skips_llm_summary_when_headroom_freed() {
+        let big = "pub fn handler() -> usize { 42 }\n".repeat(120);
+        let mut msgs = vec![msg("system", "sys")];
+        for i in 0..8 {
+            let id = format!("c{i}");
+            msgs.push(msg_with_tools(
+                "assistant",
+                "",
+                vec![tool_call(&id, "read_file", r#"{"path":"src/lib.rs"}"#)],
+            ));
+            msgs.push(tool_msg(&id, &big));
+        }
+
+        let called = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let called_flag = called.clone();
+        let report = compact_if_needed_llm(&mut msgs, 8192, 0.75, None, None, None, move |_| {
+            called_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async { Some("should not be called".to_string()) })
+        })
+        .await
+        .expect("compaction should run");
+
+        assert!(
+            !called.load(std::sync::atomic::Ordering::SeqCst),
+            "LLM summarizer should be skipped when microcompaction frees enough headroom"
+        );
+        assert!(report.after_tokens < report.before_tokens);
+        assert!(
+            report.note.contains("masked"),
+            "expected microcompaction note, got: {}",
+            report.note
+        );
+        assert_eq!(msgs[0].role, "system");
+        for (i, m) in msgs.iter().enumerate() {
+            if m.role == "tool" {
+                assert!(m.tool_call_id.is_some());
+                assert_eq!(msgs[i - 1].role, "assistant");
+                assert!(msgs[i - 1].tool_calls.is_some());
+            }
+        }
     }
 }

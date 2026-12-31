@@ -1224,4 +1224,8 @@ async fn checkpoint_persists_each_tool_round_through_acp() {
             .is_some_and(|c| c.contains("done reading")),
         "final text must be persisted"
     );
+    assert_eq!(
+        persisted.summary.title, "Test Session Title",
+        "generated session title must not be overwritten by truncated prompt"
+    );
 }

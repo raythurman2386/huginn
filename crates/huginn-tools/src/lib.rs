@@ -10,6 +10,7 @@
 mod definitions;
 mod dispatch;
 mod document;
+mod edit;
 mod git;
 mod patch;
 mod validate;
@@ -33,12 +34,12 @@ pub use definitions::{
     chat_tool_definitions, offloaded_tool_catalog, offloaded_tool_definitions,
     plan_tool_definitions, tool_definitions, tool_schema_text,
 };
-pub use dispatch::dispatch;
+pub use dispatch::{dispatch, dispatch_validated};
 pub use huginn_proto::TodoItem;
 pub use huginn_sandbox::{
     glob_segment_match, safe_command_re, system_command_autonomous, system_safe_command_re, Sandbox,
 };
-pub use validate::{validate_tool_call, MAX_ARGUMENTS_BYTES};
+pub use validate::{validate_tool_args, validate_tool_call, MAX_ARGUMENTS_BYTES};
 
 // ── Todo state ────────────────────────────────────────────────────────
 

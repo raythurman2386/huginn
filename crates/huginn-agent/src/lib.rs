@@ -28,8 +28,10 @@
 pub mod context;
 
 mod core;
+mod http;
 mod loop_control;
 mod parallel;
+mod prompts;
 mod stream;
 #[cfg(test)]
 mod tests;

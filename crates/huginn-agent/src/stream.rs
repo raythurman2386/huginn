@@ -71,6 +71,80 @@ pub(crate) async fn flush_line_buf(
     }
 }
 
+/// Default per-chunk idle timeout (seconds) for streaming SSE responses.
+const DEFAULT_STREAM_IDLE_TIMEOUT_SECS: u64 = 90;
+
+/// Read `HUGINN_STREAM_IDLE_TIMEOUT_SECS` (clamped to >= 5s) or return the default.
+pub(crate) fn stream_idle_timeout() -> std::time::Duration {
+    let secs = std::env::var("HUGINN_STREAM_IDLE_TIMEOUT_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|s| s.max(5))
+        .unwrap_or(DEFAULT_STREAM_IDLE_TIMEOUT_SECS);
+    std::time::Duration::from_secs(secs)
+}
+
+/// Consume a stream of byte chunks into a [`ParsedCompletion`].
+///
+/// Transport errors and idle timeouts are returned via [`ParsedCompletion::error`]
+/// rather than emitted directly as [`AgentEvent::Error`], so the caller decides
+/// whether to preserve partial content with `[stream interrupted]` + `Done` or
+/// abort with a single `Error`.
+pub(crate) async fn process_byte_stream<S, B, E>(
+    stream: S,
+    tx: &mpsc::Sender<AgentEvent>,
+) -> ParsedCompletion
+where
+    S: futures_util::Stream<Item = Result<B, E>> + Unpin,
+    B: AsRef<[u8]>,
+    E: std::fmt::Display,
+{
+    process_byte_stream_with_timeout(stream, tx, stream_idle_timeout()).await
+}
+
+/// Consume a stream of byte chunks with an explicit per-chunk idle timeout.
+pub(crate) async fn process_byte_stream_with_timeout<S, B, E>(
+    mut stream: S,
+    tx: &mpsc::Sender<AgentEvent>,
+    idle_timeout: std::time::Duration,
+) -> ParsedCompletion
+where
+    S: futures_util::Stream<Item = Result<B, E>> + Unpin,
+    B: AsRef<[u8]>,
+    E: std::fmt::Display,
+{
+    let mut acc = StreamAccumulator::default();
+    let mut line_buf: Vec<u8> = Vec::new();
+    let mut stream_err: Option<String> = None;
+
+    loop {
+        match tokio::time::timeout(idle_timeout, stream.next()).await {
+            Ok(Some(Ok(c))) => push_chunk(&mut line_buf, c.as_ref(), &mut acc, tx).await,
+            Ok(Some(Err(e))) => {
+                stream_err = Some(format!("Stream error: {e}"));
+                break;
+            }
+            Ok(None) => break,
+            Err(_) => {
+                stream_err = Some(format!(
+                    "Stream idle timeout after {}s",
+                    idle_timeout.as_secs()
+                ));
+                break;
+            }
+        }
+    }
+    flush_line_buf(&mut line_buf, &mut acc, tx).await;
+
+    let mut parsed = acc.finish();
+    if parsed.error.is_none() {
+        if let Some(e) = stream_err {
+            parsed.error = Some(e);
+        }
+    }
+    parsed
+}
+
 impl Agent {
     /// Process a streaming SSE response, accumulating content and tool calls.
     ///
@@ -84,31 +158,7 @@ impl Agent {
         resp: reqwest::Response,
         tx: &mpsc::Sender<AgentEvent>,
     ) -> ParsedCompletion {
-        let mut stream = resp.bytes_stream();
-        let mut acc = StreamAccumulator::default();
-        let mut line_buf: Vec<u8> = Vec::new();
-        let mut stream_err: Option<String> = None;
-
-        while let Some(item) = stream.next().await {
-            match item {
-                Ok(c) => push_chunk(&mut line_buf, &c, &mut acc, tx).await,
-                Err(e) => {
-                    let msg = format!("Stream error: {e}");
-                    let _ = tx.send(AgentEvent::Error(msg.clone())).await;
-                    stream_err = Some(msg);
-                    break;
-                }
-            }
-        }
-        flush_line_buf(&mut line_buf, &mut acc, tx).await;
-
-        let mut parsed = acc.finish();
-        if parsed.error.is_none() {
-            if let Some(e) = stream_err {
-                parsed.error = Some(e);
-            }
-        }
-        parsed
+        process_byte_stream(resp.bytes_stream(), tx).await
     }
 
     /// Process a non-streaming JSON response (fallback for weak SSE hosts).
@@ -612,5 +662,81 @@ data: [DONE]
         assert!(parsed.content.is_empty());
         let u = parsed.usage.expect("usage must survive missing choices");
         assert_eq!(u.prompt_tokens, 77);
+    }
+
+    #[tokio::test]
+    async fn byte_stream_error_does_not_emit_agent_error_event_with_partial_content() {
+        let (tx, mut rx) = mpsc::channel(8);
+        let chunks: Vec<Result<&[u8], &str>> = vec![
+            Ok(b"data: {\"choices\":[{\"delta\":{\"content\":\"Partial\"}}]}\n\n"),
+            Err("connection reset"),
+        ];
+        let parsed = process_byte_stream(futures_util::stream::iter(chunks), &tx).await;
+        assert_eq!(parsed.content, "Partial");
+        assert_eq!(
+            parsed.error.as_deref(),
+            Some("Stream error: connection reset")
+        );
+
+        let mut events = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            events.push(ev);
+        }
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, AgentEvent::TextDelta(t) if t == "Partial")),
+            "partial text delta should be emitted"
+        );
+        assert!(
+            !events.iter().any(|e| matches!(e, AgentEvent::Error(_))),
+            "process_byte_stream must not emit AgentEvent::Error directly"
+        );
+    }
+
+    #[tokio::test]
+    async fn byte_stream_error_without_content_returns_error_without_emitting_event() {
+        let (tx, mut rx) = mpsc::channel(8);
+        let chunks: Vec<Result<&[u8], &str>> = vec![Err("unexpected EOF")];
+        let parsed = process_byte_stream(futures_util::stream::iter(chunks), &tx).await;
+        assert!(parsed.content.is_empty());
+        assert_eq!(
+            parsed.error.as_deref(),
+            Some("Stream error: unexpected EOF")
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "no AgentEvent::Error should be emitted by stream reader"
+        );
+    }
+
+    #[tokio::test]
+    async fn byte_stream_idle_timeout_preserves_partial_content() {
+        let (tx, mut rx) = mpsc::channel(8);
+        let first = futures_util::stream::once(async {
+            Ok::<&[u8], &str>(
+                b"data: {\"choices\":[{\"delta\":{\"content\":\"Before stall\"}}]}\n\n",
+            )
+        });
+        let stalled = futures_util::stream::pending::<Result<&[u8], &str>>();
+        let stream = Box::pin(first.chain(stalled));
+
+        let parsed =
+            process_byte_stream_with_timeout(stream, &tx, std::time::Duration::from_millis(50))
+                .await;
+        assert_eq!(parsed.content, "Before stall");
+        let err = parsed.error.expect("idle timeout should set error");
+        assert!(
+            err.contains("idle timeout"),
+            "expected idle timeout error, got: {err}"
+        );
+        let mut events = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            events.push(ev);
+        }
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::TextDelta(t) if t == "Before stall")));
+        assert!(!events.iter().any(|e| matches!(e, AgentEvent::Error(_))));
     }
 }

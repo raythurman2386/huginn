@@ -17,6 +17,8 @@ use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+#[cfg(target_os = "linux")]
+use std::os::unix::io::{AsRawFd, OwnedFd, RawFd};
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
 
@@ -185,16 +187,12 @@ pub(crate) const RLIMIT_FSIZE_BYTES: u64 = 248 << 20;
 
 /// Apply resource limits (RLIMIT_*) to the calling process.
 ///
+/// Async-signal-safe: invokes `setrlimit` directly with no allocations or
+/// logging. Callers log the `skip_rlimits` bypass before `fork()`.
+///
 /// Linux + macOS. Caps oversized writes (RLIMIT_FSIZE), runaway CPU
 /// (RLIMIT_CPU), and fd exhaustion (RLIMIT_NOFILE). Best-effort: failures are
 /// ignored so a kernel that doesn't support a limit doesn't break the child.
-///
-/// `skip_rlimits` is set for sanctioned verification commands (`run_tests`,
-/// `run_lint`, and `run_shell` test/lint/format invocations). Those commands
-/// legitimately need to write large linker outputs (a debug test binary can
-/// exceed the RLIMIT_FSIZE cap, which would SIGXFSZ-kill it) and to burn more
-/// than 30s of CPU on a clean build. The exemption mirrors the seccomp
-/// network-block exemption already granted to the same sanctioned commands.
 ///
 /// Deliberately omitted:
 /// - `RLIMIT_AS` (virtual address space): V8/Node reserve large regions up
@@ -206,11 +204,7 @@ pub(crate) const RLIMIT_FSIZE_BYTES: u64 = 248 << 20;
 ///   busy machine it silently breaks any high-thread runtime (Node, etc.)
 ///   because the ambient thread count is already near the cap.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn apply_rlimits(skip_rlimits: bool) {
-    if skip_rlimits {
-        tracing::info!("rlimits skipped for sanctioned verification command");
-        return;
-    }
+fn apply_rlimits() {
     use rustix::process::{setrlimit, Resource, Rlimit};
     let limits = [
         (
@@ -240,15 +234,20 @@ fn apply_rlimits(skip_rlimits: bool) {
     }
 }
 
-/// Apply Landlock filesystem confinement to the calling process.
+/// Build and populate a Landlock ruleset fd *before* `fork()`.
 ///
-/// Linux-only. Grants the [`FsPolicy`] roots and denies everything else.
-/// Best-effort: if the kernel doesn't support Landlock, we log and continue.
+/// All environment inspection, path canonicalization, `PathFd` opens,
+/// `landlock_create_ruleset` / `landlock_add_rule` calls, and diagnostic
+/// logging happen here in the parent so `pre_exec` only performs the raw
+/// `prctl(PR_SET_NO_NEW_PRIVS)` + `landlock_restrict_self` syscalls.
+///
+/// Returns `None` when Landlock is disabled via `HUGINN_SANDBOX_LANDLOCK=0`,
+/// unsupported by the running kernel, or fails to construct (best-effort).
 #[cfg(target_os = "linux")]
-fn apply_landlock(workspace: &Path, extra_rw: &[PathBuf]) {
+fn prepare_landlock(workspace: &Path, extra_rw: &[PathBuf]) -> Option<OwnedFd> {
     if std::env::var("HUGINN_SANDBOX_LANDLOCK").as_deref() == Ok("0") {
         tracing::info!("landlock disabled via HUGINN_SANDBOX_LANDLOCK=0");
-        return;
+        return None;
     }
     use landlock::{
         path_beneath_rules, Access, AccessFs, CompatLevel, Compatible, Ruleset, RulesetAttr,
@@ -268,7 +267,7 @@ fn apply_landlock(workspace: &Path, extra_rw: &[PathBuf]) {
     let traversal_paths = policy.traversal_roots();
     let toolchain_paths = policy.toolchain_roots();
 
-    let result = Ruleset::default()
+    let created = Ruleset::default()
         .set_compatibility(CompatLevel::BestEffort)
         .handle_access(access_all)
         .and_then(|r| r.create())
@@ -279,56 +278,44 @@ fn apply_landlock(workspace: &Path, extra_rw: &[PathBuf]) {
         .and_then(|r| r.add_rules(path_beneath_rules(&traversal_paths, AccessFs::Execute)))
         // The toolchain dirs under `$HOME` get read+exec so cargo/rustc/node
         // can run. Everything else under `$HOME` stays traversal-only.
-        .and_then(|r| r.add_rules(path_beneath_rules(&toolchain_paths, access_read)))
-        .and_then(|r| r.restrict_self());
+        .and_then(|r| r.add_rules(path_beneath_rules(&toolchain_paths, access_read)));
 
-    match result {
-        Ok(status) => {
-            if status.ruleset == landlock::RulesetStatus::NotEnforced {
+    match created {
+        Ok(ruleset) => {
+            let fd: Option<OwnedFd> = ruleset.into();
+            if fd.is_none() {
                 tracing::warn!(
                     "Landlock not enforced (kernel too old?); filesystem confinement is best-effort"
                 );
             }
+            fd
         }
         Err(e) => {
-            tracing::warn!("Landlock failed to apply: {e}; filesystem confinement is best-effort");
+            tracing::warn!(
+                "Landlock failed to prepare: {e}; filesystem confinement is best-effort"
+            );
+            None
         }
     }
 }
 
-/// Apply a seccomp filter that blocks network exfiltration.
+/// Compile the seccomp-BPF program that kills `socket(AF_INET | AF_INET6, …)`.
 ///
-/// Linux-only. Blocks `socket()` only when the domain is AF_INET or AF_INET6.
-/// AF_UNIX sockets (esbuild, git ssh helpers) and `socketpair()` stay allowed.
-/// Denied syscalls are killed immediately (`KillProcess`).
-///
-/// The `skip_network_block` flag is for sanctioned test runners (vitest/v8
-/// opens an AF_INET socket for coverage IPC). It is captured in the
-/// `pre_exec` closure — it cannot be read from `std::env::var` after fork,
-/// because `Command::env` overrides are only applied at execve.
+/// Called at most once per process via [`cached_network_block_bpf`], before
+/// `fork()`. AF_UNIX sockets (esbuild, git ssh helpers) and `socketpair()`
+/// stay allowed.
 #[cfg(target_os = "linux")]
-fn apply_seccomp_network_block(skip_network_block: bool) {
+fn build_network_block_bpf() -> Option<seccompiler::BpfProgram> {
     use seccompiler::{
-        BpfProgram, SeccompAction, SeccompCmpArgLen, SeccompCmpOp, SeccompCondition, SeccompFilter,
-        SeccompRule,
+        SeccompAction, SeccompCmpArgLen, SeccompCmpOp, SeccompCondition, SeccompFilter, SeccompRule,
     };
     use std::convert::TryInto;
-
-    if skip_network_block {
-        tracing::info!("seccomp: network block skipped for sanctioned test runner");
-        return;
-    }
-
-    if std::env::var("HUGINN_SANDBOX_NETWORK_BLOCK").as_deref() == Ok("0") {
-        tracing::info!("seccomp: network block disabled via HUGINN_SANDBOX_NETWORK_BLOCK=0");
-        return;
-    }
 
     let target_arch = match std::env::consts::ARCH.try_into() {
         Ok(arch) => arch,
         Err(_) => {
             tracing::warn!("seccomp: unsupported arch, network block skipped");
-            return;
+            return None;
         }
     };
 
@@ -341,7 +328,7 @@ fn apply_seccomp_network_block(skip_network_block: bool) {
         Ok(c) => c,
         Err(e) => {
             tracing::warn!("seccomp: invalid AF_INET condition: {e}");
-            return;
+            return None;
         }
     };
     let inet6 = match SeccompCondition::new(
@@ -353,68 +340,145 @@ fn apply_seccomp_network_block(skip_network_block: bool) {
         Ok(c) => c,
         Err(e) => {
             tracing::warn!("seccomp: invalid AF_INET6 condition: {e}");
-            return;
+            return None;
         }
     };
     let rule_inet = match SeccompRule::new(vec![inet]) {
         Ok(r) => r,
         Err(e) => {
             tracing::warn!("seccomp: invalid AF_INET rule: {e}");
-            return;
+            return None;
         }
     };
     let rule_inet6 = match SeccompRule::new(vec![inet6]) {
         Ok(r) => r,
         Err(e) => {
             tracing::warn!("seccomp: invalid AF_INET6 rule: {e}");
-            return;
+            return None;
         }
     };
     let rules: Vec<(i64, Vec<SeccompRule>)> = vec![(libc::SYS_socket, vec![rule_inet, rule_inet6])];
 
-    let filter: BpfProgram = match SeccompFilter::new(
+    let filter = match SeccompFilter::new(
         rules.into_iter().collect(),
         SeccompAction::Allow,
         SeccompAction::KillProcess,
         target_arch,
     ) {
-        Ok(f) => match f.try_into() {
-            Ok(bpf) => bpf,
-            Err(e) => {
-                tracing::warn!("seccomp: failed to compile filter: {e}");
-                return;
-            }
-        },
+        Ok(f) => f,
         Err(e) => {
             tracing::warn!("seccomp: failed to build filter: {e}");
-            return;
+            return None;
         }
     };
 
-    if let Err(e) = seccompiler::apply_filter(&filter) {
-        tracing::warn!("seccomp: failed to apply filter: {e}");
+    match filter.try_into() {
+        Ok(bpf) => Some(bpf),
+        Err(e) => {
+            tracing::warn!("seccomp: failed to compile filter: {e}");
+            None
+        }
+    }
+}
+
+/// Process-wide cached seccomp-BPF program for the network block.
+#[cfg(target_os = "linux")]
+fn cached_network_block_bpf() -> Option<&'static seccompiler::BpfProgram> {
+    static BPF: std::sync::OnceLock<Option<seccompiler::BpfProgram>> = std::sync::OnceLock::new();
+    BPF.get_or_init(build_network_block_bpf).as_ref()
+}
+
+/// Resolve the pre-compiled seccomp network-block filter *before* `fork()`.
+///
+/// The `skip_network_block` flag is for sanctioned test runners (vitest/v8
+/// opens an AF_INET socket for coverage IPC). Env checks and logging happen
+/// here in the parent so `pre_exec` stays strictly async-signal-safe.
+#[cfg(target_os = "linux")]
+fn prepare_seccomp_network_block(
+    skip_network_block: bool,
+) -> Option<&'static seccompiler::BpfProgram> {
+    if skip_network_block {
+        tracing::info!("seccomp: network block skipped for sanctioned test runner");
+        return None;
+    }
+    if std::env::var("HUGINN_SANDBOX_NETWORK_BLOCK").as_deref() == Ok("0") {
+        tracing::info!("seccomp: network block disabled via HUGINN_SANDBOX_NETWORK_BLOCK=0");
+        return None;
+    }
+    cached_network_block_bpf()
+}
+
+/// Enforce a pre-created Landlock ruleset fd in the child process.
+///
+/// Async-signal-safe: only calls `prctl(PR_SET_NO_NEW_PRIVS)` and
+/// `syscall(SYS_landlock_restrict_self)`. Ignores `ENOSYS`/`EOPNOTSUPP` for
+/// best-effort fallback on older kernels; returns raw OS errors otherwise.
+#[cfg(target_os = "linux")]
+fn apply_landlock_fd(fd: RawFd) -> std::io::Result<()> {
+    if unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } != 0 {
+        let errno = std::io::Error::last_os_error()
+            .raw_os_error()
+            .unwrap_or(libc::EPERM);
+        return Err(std::io::Error::from_raw_os_error(errno));
+    }
+    if unsafe { libc::syscall(libc::SYS_landlock_restrict_self, fd, 0usize) } != 0 {
+        let errno = std::io::Error::last_os_error()
+            .raw_os_error()
+            .unwrap_or(libc::EPERM);
+        if errno != libc::ENOSYS && errno != libc::EOPNOTSUPP {
+            return Err(std::io::Error::from_raw_os_error(errno));
+        }
+    }
+    Ok(())
+}
+
+/// Apply a pre-compiled seccomp-BPF program in the child process.
+///
+/// Async-signal-safe: `seccompiler::apply_filter` only invokes `prctl` and
+/// `syscall(SYS_seccomp)` with a stack-allocated `sock_fprog` pointing to the
+/// cached static slice. Ignores `ENOSYS`/`EPERM`/`EINVAL` so nested containers
+/// that disallow seccomp fall back best-effort; returns raw OS errors otherwise.
+#[cfg(target_os = "linux")]
+fn apply_seccomp_bpf(bpf: &seccompiler::BpfProgram) -> std::io::Result<()> {
+    match seccompiler::apply_filter(bpf) {
+        Ok(()) => Ok(()),
+        Err(seccompiler::Error::Prctl(e)) | Err(seccompiler::Error::Seccomp(e)) => {
+            let errno = e.raw_os_error().unwrap_or(libc::EINVAL);
+            if errno == libc::ENOSYS || errno == libc::EPERM || errno == libc::EINVAL {
+                Ok(())
+            } else {
+                Err(std::io::Error::from_raw_os_error(errno))
+            }
+        }
+        Err(_) => Ok(()),
     }
 }
 
 /// Apply all OS-level confinement to the calling process (the child).
 ///
-/// Called from `pre_exec` before `exec` (Unix only). Best-effort: each layer
-/// logs and continues on failure so a kernel that doesn't support a feature
-/// doesn't break the child.
+/// Called from `pre_exec` after `fork()` and before `exec()` (Unix only).
+/// Strictly async-signal-safe: performs zero heap allocations, takes zero
+/// locks, emits no logs, and reads no environment variables.
 #[cfg(unix)]
 fn apply_os_confinement(
-    workspace: &Path,
-    extra_rw: &[PathBuf],
-    skip_network_block: bool,
+    #[cfg(target_os = "linux")] landlock_fd: Option<RawFd>,
+    #[cfg(target_os = "linux")] seccomp_bpf: Option<&'static seccompiler::BpfProgram>,
     skip_rlimits: bool,
-) {
+) -> std::io::Result<()> {
     unsafe { libc::setpgid(0, 0) };
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    apply_rlimits(skip_rlimits);
+    if !skip_rlimits {
+        apply_rlimits();
+    }
     #[cfg(target_os = "linux")]
-    apply_landlock(workspace, extra_rw);
+    if let Some(fd) = landlock_fd {
+        apply_landlock_fd(fd)?;
+    }
     #[cfg(target_os = "linux")]
-    apply_seccomp_network_block(skip_network_block);
+    if let Some(bpf) = seccomp_bpf {
+        apply_seccomp_bpf(bpf)?;
+    }
+    Ok(())
 }
 
 /// Set up a clean-but-usable environment for a shell subprocess.
@@ -540,16 +604,34 @@ pub fn spawn_confined(
     skip_network_block: bool,
     skip_rlimits: bool,
 ) -> Result<ConfinedChild> {
-    let ws = workspace.to_path_buf();
-    let extra = extra_rw.to_vec();
+    if skip_rlimits {
+        tracing::info!("rlimits skipped for sanctioned verification command");
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (workspace, extra_rw, skip_network_block);
+
+    #[cfg(target_os = "linux")]
+    let landlock_fd = prepare_landlock(workspace, extra_rw);
+    #[cfg(target_os = "linux")]
+    let landlock_raw_fd = landlock_fd.as_ref().map(AsRawFd::as_raw_fd);
+    #[cfg(target_os = "linux")]
+    let seccomp_bpf = prepare_seccomp_network_block(skip_network_block);
+
     unsafe {
         cmd.pre_exec(move || {
-            apply_os_confinement(&ws, &extra, skip_network_block, skip_rlimits);
-            Ok(())
+            apply_os_confinement(
+                #[cfg(target_os = "linux")]
+                landlock_raw_fd,
+                #[cfg(target_os = "linux")]
+                seccomp_bpf,
+                skip_rlimits,
+            )
         });
     }
 
     let child = cmd.spawn().context("spawn command")?;
+    #[cfg(target_os = "linux")]
+    drop(landlock_fd);
     Ok(ConfinedChild { child })
 }
 
@@ -793,6 +875,32 @@ mod tests {
         assert!(policy.allows_write(&ws));
         assert!(!policy.allows_write(&tmp));
         assert!(!policy.allows_write(&tmp.join("huginn_eval_escape_probe.txt")));
+    }
+
+    #[test]
+    fn seccomp_network_block_bpf_is_cached() {
+        let first = cached_network_block_bpf().expect("BPF filter compiles on Linux");
+        let second = cached_network_block_bpf().expect("BPF filter stays cached");
+        assert!(!first.is_empty());
+        assert!(std::ptr::eq(first, second));
+    }
+
+    #[test]
+    fn spawn_confined_runs_child_with_precomputed_confinement() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("workspace");
+        std::fs::create_dir_all(&ws).unwrap();
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c")
+            .arg("echo confined-ok")
+            .current_dir(&ws)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let mut confined = spawn_confined(&mut cmd, &ws, &[], false, false).unwrap();
+        let (status, stdout, _stderr) = wait_for_child(&mut confined.child, 5).unwrap();
+        assert_eq!(status.code(), Some(0));
+        assert_eq!(String::from_utf8_lossy(&stdout).trim(), "confined-ok");
     }
 }
 

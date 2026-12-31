@@ -7,12 +7,12 @@
 //! Inspired by the agent-harness ideas in xAI's [Grok Build](https://github.com/xai-org/grok-build);
 //! not affiliated.
 //!
-//! One binary, no cloud auth — a streaming agent loop
-//! with tools, plan mode, context compaction, and parallel sub-agents, talking
-//! to any OpenAI-compatible `/v1/chat/completions` endpoint (local Ollama by
-//! default, Ollama Cloud with a Bearer token optionally). Subprocesses are
-//! confined with Landlock, seccomp, rlimits, and openat2 (Linux) or rlimits
-//! (macOS).
+//! One binary — a streaming agent loop with tools, plan mode, context
+//! compaction, and parallel sub-agents, talking to Grok by default (via
+//! `huginn login`) or any OpenAI-compatible `/v1/chat/completions` endpoint
+//! (local Ollama, Ollama Cloud, OpenRouter, OpenCode Go, or custom).
+//! Subprocesses are confined with Landlock, seccomp, rlimits, and openat2
+//! (Linux) or rlimits (macOS).
 //!
 //! ## Modules
 //!
@@ -209,7 +209,7 @@ enum SelfSubcommand {
 }
 
 /// Run `grok login` so `~/.grok/auth.json` is refreshed for the grok provider.
-fn run_grok_login() -> Result<()> {
+async fn run_grok_login() -> Result<()> {
     let status = std::process::Command::new("grok")
         .arg("login")
         .status()
@@ -219,7 +219,7 @@ fn run_grok_login() -> Result<()> {
     if !status.success() {
         anyhow::bail!("`grok login` exited with {status}");
     }
-    match huginn::config::grok_auth::resolve_session() {
+    match huginn::config::grok_auth::resolve_session_async().await {
         Ok(_) => {
             println!(
                 "Grok session ready ({})",
@@ -237,12 +237,15 @@ fn run_grok_login() -> Result<()> {
 /// TTY with the TUI alternate screen, so a log line would paint at the cursor
 /// (the input bar). When stdout is piped, write to stderr instead.
 fn init_tracing() {
-    // Default to warn for dependencies and info for this crate only — the
+    // Default to warn for dependencies and info for workspace crates — the
     // agent loop logs per-iteration HTTP and stream timings. Two bare
-    // directives override each other (last wins), so the crate must be
-    // targeted explicitly; an explicit RUST_LOG still wins.
-    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn,huginn=info"));
+    // directives override each other (last wins), so each workspace crate must
+    // be targeted explicitly; an explicit RUST_LOG still wins.
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+        tracing_subscriber::EnvFilter::new(
+            "warn,huginn=info,huginn_agent=info,huginn_tools=info,huginn_sandbox=info,huginn_persist=info,huginn_config=info,huginn_tui=info,huginn_acp=info",
+        )
+    });
 
     let use_file = std::io::stdout().is_terminal();
     if use_file {
@@ -295,7 +298,7 @@ async fn main() -> Result<()> {
             Command::SelfCmd { cmd } => match cmd {
                 SelfSubcommand::Update(args) => return huginn::update::run(args.clone()).await,
             },
-            Command::Login => return run_grok_login(),
+            Command::Login => return run_grok_login().await,
         }
     }
 
@@ -303,7 +306,7 @@ async fn main() -> Result<()> {
     // provider reads ~/.grok/auth.json and may refresh the token. That must
     // not run for a usage error, and `--list-sessions` / `--export` / `--acp`
     // stay valid without a prompt.
-    let task = cli.prompt.clone().unwrap_or_else(|| cli.task.join(" "));
+    let task = cli.prompt.unwrap_or_else(|| cli.task.join(" "));
     if task.is_empty()
         && cli.headless
         && !cli.tui
@@ -330,16 +333,20 @@ async fn main() -> Result<()> {
 
     // First-run onboarding: interactive + unconfigured + un-overridden → run
     // the wizard, which writes ~/.huginn/config.toml (+ ~/.huginn/.env key) and
-    // returns the resulting config. Skips automatically for --headless/--yolo/
-    // --acp/CI (non-TTY) and any existing config or explicit provider/model.
+    // returns the resulting config. Skips when stdin is not a TTY (e.g. --acp
+    // or CI), when running read-only local session commands (--list-sessions /
+    // --export), when any provider config exists, or when --model, --provider,
+    // or HUGINN_PROVIDER is set (`--headless` and `--yolo` are not special-cased).
+    let read_only_session_cmd = cli.list_sessions || cli.export.is_some();
     let cfg = load_config_file(&workspace);
-    let cfg = if needs_onboarding(
-        &cfg,
-        cli.model.clone(),
-        cli.provider.clone(),
-        std::env::var("HUGINN_PROVIDER").ok(),
-        runner::stdin_is_tty(),
-    ) {
+    let cfg = if !read_only_session_cmd
+        && needs_onboarding(
+            &cfg,
+            cli.model.clone(),
+            cli.provider.clone(),
+            std::env::var("HUGINN_PROVIDER").ok(),
+            runner::stdin_is_tty(),
+        ) {
         let cfg = run_onboarding().await?;
         // The wizard may have just written an API key to ~/.huginn/.env. Reload
         // it now so resolve_provider()/resolve_key() below picks up the key in
@@ -350,17 +357,14 @@ async fn main() -> Result<()> {
     } else {
         cfg
     };
-    // Clone for the TUI, which needs the full config to resolve /provider
-    // against config-declared providers after `cfg` fields are moved out below.
-    let cfg_for_tui = cfg.clone();
-    // Clone for the ACP branch, which needs the full config to enumerate
-    // configured providers for the model picker (same reason — `cfg` fields
-    // are moved out below).
-    let cfg_for_acp = cfg.clone();
+    // Clone for ACP or TUI (mutually exclusive), which need the full config
+    // to enumerate or resolve configured providers after `cfg` fields are moved
+    // out below.
+    let full_cfg = cfg.clone();
     let efficiency = EfficiencyFlags::from_config(&cfg);
 
     // Resolve the active provider: CLI --provider > HUGINN_PROVIDER env >
-    // config `provider` > builtin `ollama`. Endpoint + auth come from the
+    // config `provider` > builtin `grok`. Endpoint + auth come from the
     // provider (config `[providers.*]` table + provider-scoped key env vars).
     let provider = resolve_provider(&cfg, cli.provider);
 
@@ -374,7 +378,8 @@ async fn main() -> Result<()> {
         .unwrap_or_else(|| infer_context_window(&model));
 
     // If no explicit override, try the live provider API for the real value
-    let context_window = if cli.context_window.is_none()
+    let context_window = if !read_only_session_cmd
+        && cli.context_window.is_none()
         && env_context_window().is_none()
         && cfg.context_window.is_none()
         && provider.grok_login_required().is_none()
@@ -466,7 +471,7 @@ async fn main() -> Result<()> {
     };
 
     if cli.acp {
-        return huginn::acp::run_stdio(settings, cfg_for_acp).await;
+        return huginn::acp::run_stdio(settings, full_cfg).await;
     }
 
     if let Some(tasks) = cli.parallel {
@@ -577,15 +582,13 @@ async fn main() -> Result<()> {
         None
     };
 
-    let task = cli.prompt.unwrap_or_else(|| cli.task.join(" "));
-
     if let Some(msg) = settings.provider.grok_login_required() {
         anyhow::bail!(msg);
     }
 
     // Default to TUI when no task given
     if (task.is_empty() && !cli.headless) || cli.tui {
-        return huginn::tui::run_tui(settings, cfg_for_tui, resume_session).await;
+        return huginn::tui::run_tui(settings, full_cfg, resume_session).await;
     }
 
     let workspace = settings.workspace.clone();
@@ -649,7 +652,7 @@ async fn headless_run(
     let mut session = if let Some(s) = resume_session {
         s
     } else {
-        store.create(&settings.model)?
+        store.create_with_provider(&settings.provider.name, &settings.model)?
     };
 
     // Goal/todo state lives in the session dir: a fresh session starts

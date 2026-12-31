@@ -41,6 +41,37 @@ pub fn dispatch(
     read_only: bool,
     tool_offload: bool,
 ) -> Result<String, ToolError> {
+    if let Err(msg) = super::validate::validate_tool_args(name, args) {
+        if read_only && is_write_tool(name) {
+            return Ok(format!(
+                "Error: tool '{}' is not available in read-only mode. \
+                 Use --mode agent to enable write tools.",
+                name
+            ));
+        }
+        if name == "tool_schema" && !tool_offload {
+            return Ok(
+                "Error: tool_schema is only available when efficiency.tool_offload is enabled. All tool schemas are already in the static tool list."
+                    .into(),
+            );
+        }
+        return Ok(msg);
+    }
+    dispatch_validated(sandbox, state_dir, name, args, read_only, tool_offload)
+}
+
+/// Dispatch a tool call whose arguments have already been validated via
+/// [`crate::validate_tool_call`] or [`crate::validate_tool_args`].
+///
+/// Still enforces `read_only` and `tool_offload` gates.
+pub fn dispatch_validated(
+    sandbox: &Sandbox,
+    state_dir: Option<&std::path::Path>,
+    name: &str,
+    args: &serde_json::Value,
+    read_only: bool,
+    tool_offload: bool,
+) -> Result<String, ToolError> {
     if read_only && is_write_tool(name) {
         return Ok(format!(
             "Error: tool '{}' is not available in read-only mode. \
@@ -53,10 +84,6 @@ pub fn dispatch(
             "Error: tool_schema is only available when efficiency.tool_offload is enabled. All tool schemas are already in the static tool list."
                 .into(),
         );
-    }
-    let raw = serde_json::to_string(args).unwrap_or_default();
-    if let Err(msg) = super::validate::validate_tool_call(name, &raw, args) {
-        return Ok(msg);
     }
     let res: anyhow::Result<String> = match name {
         "list_dir" => {
@@ -90,7 +117,7 @@ pub fn dispatch(
                 .get("replace_all")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
-            sandbox.search_replace(path, old, new, all)
+            super::edit::search_replace(sandbox, path, old, new, all)
         }
         "write_file" => {
             let path = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
@@ -231,10 +258,14 @@ pub fn dispatch(
         }
         "memory_search" => {
             let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
-            Ok(huginn_persist::memory::search_memory(
-                &sandbox.workspace,
-                query,
-            ))
+            if sandbox.scope.is_system() {
+                Ok(huginn_persist::memory::search_system_memory(query))
+            } else {
+                Ok(huginn_persist::memory::search_memory(
+                    &sandbox.workspace,
+                    query,
+                ))
+            }
         }
         other => return Ok(format!("Unknown tool: {}", other)),
     };

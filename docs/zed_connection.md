@@ -21,7 +21,7 @@ discovers ACP agents on its own — point it at the same `huginn --acp` command.
 
 - **Zed 1.14+** (external agents require a recent Zed)
 - **Huginn** installed and on your `PATH` (see the root [README](../README.md#install));
-  verify with `huginn --version` → should print `huginn 0.5.17` or newer.
+  verify with `huginn --version` → should print `huginn 0.7.2` or newer.
 - A reachable model endpoint. The default provider is `grok` (`grok-4.7`).
   On a new machine run `huginn login` once before the first Zed thread.
   Zed's ACP process is not a terminal, so the first-run wizard does not run

@@ -126,24 +126,49 @@ pub fn dangerous_re() -> &'static Regex {
 
 /// Allowlist of known-safe development commands.
 ///
-/// When `confirm_shell` is enabled (the default, non-`--yolo` path), commands
-/// matching this regex run without a confirmation prompt. Commands outside
-/// this set require explicit user approval. This is a convenience, not a
-/// security boundary — the allowlist can be bypassed by chaining commands
-/// (e.g. `cargo build && rm -rf ~`), which is why the denylist still applies.
+/// When `confirm_shell` is enabled (the default, non-`--yolo` path), single
+/// commands matching this regex run without a confirmation prompt. Commands
+/// outside this set — and any compound command containing shell chaining,
+/// piping, redirection, substitution, or newline metacharacters (`;`, `|`,
+/// `&`, `<`, `>`, `` ` ``, `$(`, `\n`, `\r`) — require explicit user approval.
+/// This is a convenience gate, not a security boundary; OS-level confinement
+/// and the denylist still apply.
 pub fn safe_command_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r"(?i)^\s*(cargo|rustc|rustup|rustfmt|go|node|npm|npx|yarn|pnpm|bun|deno|uv|python|python3|pip|pip3|poetry|pytest|ruff|mypy|black|isort|flake8|eslint|prettier|tsc|jest|vitest|mocha|make|cmake|ninja|meson|just|gcc|g\+\+|clang|clang\+\+|ld|lld|ar|strip|objcopy|objdump|nm|readelf|size|strings|file|where|which|type|command|hash|set|env|printenv|pwd|cd|ls|dir|cat|head|tail|wc|sort|uniq|cut|tr|sed|awk|grep|rg|fd|find|findstr|xargs|tee|diff|cmp|comp|fc|comm|patch|tar|gzip|gunzip|bzip2|bunzip2|xz|unxz|zip|unzip|git|hg|svn|fossil|pijul|jj|echo|printf|true|false|test|\[|expr|sleep|date|stat|du|df|basename|dirname|realpath|readlink|mkdir|touch|copy|cp|move|mv|ren|rename|chmod|chown|icacls|attrib|id|whoami|uname|hostname|uptime|ps|tasklist|time|timeout|nice|renice|nohup|exec|source|\.|call|cmd|jq|yq|bat|delta|sccache|wasm-pack|hyperfine|tokei|buf|protoc)(\s|$)",
+            r"(?i)^[ \t]*(?:cargo|rustc|rustup|rustfmt|go|node|npm|npx|yarn|pnpm|bun|deno|uv|python|python3|pip|pip3|poetry|pytest|ruff|mypy|black|isort|flake8|eslint|prettier|tsc|jest|vitest|mocha|make|cmake|ninja|meson|just|gcc|g\+\+|clang|clang\+\+|ld|lld|ar|strip|objcopy|objdump|nm|readelf|size|strings|file|where|which|type|command|hash|set|env|printenv|pwd|cd|ls|dir|cat|head|tail|wc|sort|uniq|cut|tr|sed|awk|grep|rg|fd|find|findstr|xargs|tee|diff|cmp|comp|fc|comm|patch|tar|gzip|gunzip|bzip2|bunzip2|xz|unxz|zip|unzip|git|hg|svn|fossil|pijul|jj|echo|printf|true|false|test|\[|expr|sleep|date|stat|du|df|basename|dirname|realpath|readlink|mkdir|touch|copy|cp|move|mv|ren|rename|chmod|chown|icacls|attrib|id|whoami|uname|hostname|uptime|ps|tasklist|time|timeout|nice|renice|nohup|exec|source|\.|call|cmd|jq|yq|bat|delta|sccache|wasm-pack|hyperfine|tokei|buf|protoc)(?:$|[ \t]+(?:[^;|&<>`\r\n$]|\$+[^(|;&<>`\r\n$]|\$+$)*$)",
         )
         .expect("valid regex")
     })
 }
 
-/// System-scope allowlist: commands the system agent may run without a
-/// confirmation prompt. Tiered on top of [`safe_command_re`] (which still
-/// applies — dev commands stay safe in system scope too).
+/// Returns `true` if `command` contains any shell control, chaining, piping,
+/// redirection, command-substitution, or newline metacharacter.
+fn has_shell_control_metachars(command: &str) -> bool {
+    let bytes = command.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        match b {
+            b';' | b'|' | b'&' | b'<' | b'>' | b'`' | b'\n' | b'\r' => return true,
+            b'$' if bytes.get(i + 1) == Some(&b'(') => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Decide whether a repo-scope `run_shell` command may run without
+/// confirmation.
+///
+/// Rejects any command containing shell control, chaining, piping, redirection,
+/// substitution, or newline metacharacters (`;`, `|`, `&`, `<`, `>`, `` ` ``,
+/// `$(`, `\n`, `\r`) and requires the command to match [`safe_command_re`].
+pub fn is_safe_command(command: &str) -> bool {
+    !has_shell_control_metachars(command) && safe_command_re().is_match(command)
+}
+
+/// System-scope allowlist: read-only diagnostic commands the system agent may
+/// run without a confirmation prompt.
 ///
 /// Autonomous in system scope (read-only diagnostics only):
 /// - `pacman` query/search/info forms (never `-S`/`-R`/`-U`/`--sync`),
@@ -160,13 +185,15 @@ pub fn safe_command_re() -> &'static Regex {
 /// `journalctl --vacuum*`/`--rotate` (log deletion), `omarchy
 /// install/refresh/restart/theme set/pkg/remove`, anything matching the
 /// destructive denylist (`dangerous_re`), `sudo`/`su`, power operations,
-/// process kills, and raw config writes outside the sandbox's file tools.
+/// process kills, dev-allowlist mutations (`chmod`, `mv`, `cp`, …), and raw
+/// config writes outside the sandbox's file tools.
 ///
-/// Whole-line safety is enforced separately by
-/// [`system_command_autonomous`]: every `|`-segment must individually match
-/// this allowlist, and sequencing/redirect metacharacters (`;`, `&&`, `||`,
-/// `>`, `<`, `$(`, backticks) force a confirmation — an allowlisted prefix
-/// alone must never approve a compound line.
+/// Whole-line safety is enforced separately by [`system_command_autonomous`]:
+/// any shell control, pipe, redirect, substitution, or newline metacharacter
+/// (`;`, `|`, `&`, `<`, `>`, `` ` ``, `$(`, `\n`, `\r`) forces confirmation,
+/// state-changing `journalctl` flags (`--vacuum*`, `--rotate`) force
+/// confirmation, and only this allowlist (not [`safe_command_re`]) is honored
+/// in system scope.
 pub fn system_safe_command_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
@@ -208,14 +235,18 @@ pub fn system_safe_command_re() -> &'static Regex {
 /// system scope.
 ///
 /// Rules, in order:
-/// 1. Sequencing/redirect/substitution metacharacters (`;`, `&`, `<`, `>`,
-///    backtick, `$(`) always prompt — an allowlisted prefix (`systemctl
-///    status x; sudo …`) must not approve what follows, and `>` changes
-///    where data lands.
-/// 2. Otherwise the line must be autonomous segment-by-segment: each
-///    `|`-separated segment individually matches the system read-only
-///    allowlist ([`system_safe_command_re`]) or the dev allowlist
-///    ([`safe_command_re`]). A pipe to a non-allowlisted sink prompts.
+/// 1. Only applies in system scope (`scope.is_system()`); repo scope always
+///    returns `false`.
+/// 2. Any shell control, pipe, redirect, substitution, or newline
+///    metacharacter (`;`, `|`, `&`, `<`, `>`, backtick, `$(`, `\n`, `\r`)
+///    forces a prompt — compound lines, pipes (where a sink like `tee` can
+///    write privileged files), redirects, and substitutions are never
+///    auto-approved.
+/// 3. State-changing `journalctl` flags (`--vacuum*`, `--rotate`) force a
+///    prompt.
+/// 4. The trimmed single command must match [`system_safe_command_re`] alone;
+///    [`safe_command_re`] is deliberately not honored in system scope because
+///    dev commands (`chmod`, `mv`, `cp`, …) mutate system files.
 ///
 /// This gate never *blocks*: anything it does not auto-approve still goes
 /// through the normal confirmation prompt (or runs under `--yolo`).
@@ -223,26 +254,12 @@ pub fn system_command_autonomous(command: &str, scope: huginn_proto::Scope) -> b
     if !scope.is_system() {
         return false;
     }
-    // Any metacharacter forces a prompt: sequencing (`;`, `&&`, `||`),
-    // pipes (`|` — the sink can be a writer: `lscpu | tee /etc/ld.so.preload`),
-    // redirection (`>`), and substitution (`$(`, backtick). An allowlisted
-    // prefix must never stand in for what follows it, and segment-wise
-    // approval via the dev allowlist would let `chmod`/`tee`-class sinks
-    // write privileged files. System-scope diagnostics are issued as single
-    // commands; anything compound prompts.
-    let sequence = Regex::new(r"[;|&<>`]|\$\(").expect("valid regex");
-    if sequence.is_match(command) {
+    if has_shell_control_metachars(command) {
         return false;
     }
-    // journalctl's --vacuum* / --rotate flags delete or rotate logs: they are
-    // state-changing, so journalctl is only autonomous without them (checked
-    // here because the regex crate has no lookahead).
     if command.contains("--vacuum") || command.contains("--rotate") {
         return false;
     }
-    // Only the system read-only allowlist auto-runs. The dev allowlist
-    // (chmod, mv, cp, …) is deliberately NOT honored here: in system scope
-    // those targets are system files, so mutations prompt.
     system_safe_command_re().is_match(command.trim())
 }
 
@@ -341,21 +358,6 @@ impl Sandbox {
             scope,
             sparse_lines: false,
         }
-    }
-}
-
-/// Truncate output to max chars with a clear marker.
-///
-/// Char-safe: truncates on a character boundary so multi-byte UTF-8 never
-/// panics on a byte-slice boundary. Production tool results use
-/// [`Sandbox::present_output`] instead of dropping the middle of the output.
-#[allow(dead_code)]
-pub fn truncate_output(s: &str, max: usize) -> String {
-    if s.chars().count() <= max {
-        s.to_string()
-    } else {
-        let truncated: String = s.chars().take(max).collect();
-        format!("{}\n...[truncated at {} chars]", truncated, max)
     }
 }
 
@@ -472,4 +474,91 @@ pub fn glob_segment_match(text: &str, pat: &str) -> bool {
         pi += 1;
     }
     pi == p.len()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn safe_command_accepts_single_allowlisted_commands() {
+        let allowed = [
+            "cargo test",
+            "cargo clippy --all-targets -- -D warnings",
+            "git status",
+            "find . -name '*.rs'",
+            "echo $HOME",
+            "echo $$",
+            "ls",
+            "  pwd  ",
+            "nohup cargo build",
+        ];
+        for cmd in allowed {
+            assert!(
+                safe_command_re().is_match(cmd),
+                "expected safe_command_re to match: {cmd}"
+            );
+            assert!(
+                is_safe_command(cmd),
+                "expected is_safe_command to allow: {cmd}"
+            );
+        }
+    }
+
+    #[test]
+    fn safe_command_rejects_compound_and_metachar_chaining() {
+        let rejected = [
+            "cargo test && rm -rf ~",
+            "cargo test || rm -rf ~",
+            "cargo test; rm -rf ~",
+            "cargo test | sh",
+            "git log `id`",
+            "echo $(whoami)",
+            "echo $$(whoami)",
+            "cargo test > /tmp/out",
+            "cat < /etc/passwd",
+            "cargo test\nrm -rf ~",
+            "cargo\nrm -rf ~",
+            "cargo test\rrm -rf ~",
+            "cargo test & rm -rf ~",
+            "nohup cargo build &",
+            "\ncargo test",
+        ];
+        for cmd in rejected {
+            assert!(
+                !safe_command_re().is_match(cmd),
+                "expected safe_command_re to reject: {cmd:?}"
+            );
+            assert!(
+                !is_safe_command(cmd),
+                "expected is_safe_command to reject: {cmd:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn system_command_autonomous_rejects_newlines_and_metachars() {
+        assert!(system_command_autonomous(
+            "systemctl status ollama",
+            huginn_proto::Scope::System
+        ));
+        for cmd in [
+            "systemctl status ollama\nsudo reboot",
+            "lsblk\rreboot",
+            "free && reboot",
+            "lscpu | tee /etc/ld.so.preload",
+            "lsblk; reboot",
+            "lsblk > /tmp/x",
+            "lsblk < /dev/null",
+            "echo $(id)",
+            "lsblk `id`",
+            "journalctl --vacuum-size=1M",
+            "journalctl --rotate",
+        ] {
+            assert!(
+                !system_command_autonomous(cmd, huginn_proto::Scope::System),
+                "expected system_command_autonomous to reject: {cmd:?}"
+            );
+        }
+    }
 }

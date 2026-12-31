@@ -14,7 +14,7 @@ use tokio::sync::mpsc;
 
 use huginn_proto::ToolError;
 use huginn_tools::{
-    dispatch, safe_command_re, system_command_autonomous, validate_tool_call, Sandbox,
+    dispatch_validated, safe_command_re, system_command_autonomous, validate_tool_call, Sandbox,
     MAX_ARGUMENTS_BYTES,
 };
 
@@ -409,7 +409,7 @@ impl Agent {
                 let tool_offload = self.settings.efficiency.tool_offload;
                 let dispatch_result: Result<String, ToolError> =
                     tokio::task::spawn_blocking(move || {
-                        dispatch(
+                        dispatch_validated(
                             &sandbox,
                             state_dir.as_deref(),
                             &dispatch_name,
@@ -437,7 +437,7 @@ impl Agent {
                 handles.push((
                     idx,
                     tokio::task::spawn_blocking(move || {
-                        let result = dispatch(
+                        let result = dispatch_validated(
                             &sandbox,
                             state_dir.as_deref(),
                             &name,
@@ -475,11 +475,7 @@ impl Agent {
             );
         }
 
-        let mut refresh_state = false;
         for slot in slots.into_iter().flatten() {
-            if matches!(slot.name.as_str(), "goal_set" | "todo_write") {
-                refresh_state = true;
-            }
             self.record_tool_result(
                 tx,
                 slot.id,
@@ -489,9 +485,6 @@ impl Agent {
                 slot.is_verification,
             )
             .await;
-        }
-        if refresh_state {
-            self.install_pinned_prompt();
         }
 
         // Plan progress: mark the current step Completed and advance to

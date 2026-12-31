@@ -244,3 +244,30 @@ fn session_persistence_roundtrip() {
         "at least one session summary.json should exist"
     );
 }
+
+#[test]
+fn list_sessions_skips_onboarding_and_network_without_config() {
+    let home = tempfile::tempdir().unwrap();
+    let ws = tempfile::tempdir().unwrap();
+    let out = Command::new(huginn_bin())
+        .args(["-w", ws.path().to_str().unwrap(), "--list-sessions"])
+        .env("HOME", home.path())
+        .env_remove("HUGINN_PROVIDER")
+        .env_remove("HUGINN_API_KEY")
+        .output()
+        .expect("failed to spawn huginn");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "--list-sessions should exit 0 without config; stdout={stdout} stderr={stderr}"
+    );
+    assert!(
+        !stdout.contains("Welcome to Huginn"),
+        "--list-sessions must not trigger onboarding; stdout={stdout}"
+    );
+    assert!(
+        stdout.contains("No saved sessions"),
+        "expected empty session list message; stdout={stdout}"
+    );
+}

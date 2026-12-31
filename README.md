@@ -93,8 +93,8 @@ latest), `--to DIR` (install directory, default `~/.cargo/bin`),
 `--force` (overwrite an existing binary without prompting).
 
 Build from source with `cargo build --release` or
-`cargo install --path .` (Rust 1.88 is the MSRV; the repo pins a newer
-toolchain in `rust-toolchain.toml`).
+`cargo install --path .` (MSRV is Rust 1.88 in `Cargo.toml`; CI and local
+development pin Rust 1.97 in `rust-toolchain.toml`).
 
 To update a binary that is already installed:
 
@@ -310,6 +310,15 @@ for the per-run iteration budget, default 60, and others documented in
 still read as fallbacks when the `HUGINN_` var is unset. There is no
 `--max-iterations` flag; set `HUGINN_MAX_ITER` or `max_iterations` in
 config.
+
+Opt-in token-efficiency flags (all off by default; config keys win over
+their env vars): `lean_prompt` (`HUGINN_LEAN_PROMPT`), `tool_offload`
+(`HUGINN_TOOL_OFFLOAD` — advertises only the core tool set plus
+`tool_schema` for loading offloaded tool schemas on demand),
+`sparse_line_numbers` (`HUGINN_SPARSE_LINES`), `short_compact`
+(`HUGINN_SHORT_COMPACT`), and `subagent_handoff`
+(`HUGINN_SUBAGENT_HANDOFF`). See
+[docs/configuration.md](docs/configuration.md#efficiency-flags).
 
 **Global (`~/.huginn/`)**
 

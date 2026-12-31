@@ -78,6 +78,7 @@ impl Agent {
                     "I received several empty replies and could not produce a final answer.".into(),
                 ),
                 None,
+                false,
             )
             .await?;
             return Ok(false);
@@ -152,18 +153,7 @@ impl Agent {
             margin,
         );
 
-        // Toolless request: no `tools`/`tool_choice`, so the model can only
-        // produce a final text answer (no tool calls to burn more iterations).
-        let mut body = serde_json::json!({
-            "model": self.settings.model,
-            "messages": super::core::request_messages_json(&self.messages),
-            "temperature": self.settings.temperature_json(),
-            "max_tokens": clamped_max,
-            "stream": !self.settings.no_stream,
-        });
-        if !self.settings.no_stream && self.usage_supported {
-            body["stream_options"] = serde_json::json!({"include_usage": true});
-        }
+        let mut body = self.build_wrap_up_body(clamped_max);
 
         let url = format!(
             "{}/chat/completions",
@@ -174,15 +164,10 @@ impl Agent {
             Ok(r) => r,
             Err(e) => {
                 tracing::warn!("summary request failed after budget exhaustion: {e}");
-                return self.emit_summary(tx, None, None).await;
+                return self.emit_summary(tx, None, None, false).await;
             }
         };
 
-        // Any tool calls parsed here are ignored — with no tools advertised the
-        // model cannot legitimately emit one; we only keep the text content.
-        // Do not observe usage here: this request has no tools schema, so its
-        // prompt_tokens would skew the EMA used for tool-bearing clamps. The
-        // meter is still persisted on the summary message below.
         let parsed = if self.settings.no_stream {
             self.process_non_stream(resp, tx).await
         } else {
@@ -190,29 +175,70 @@ impl Agent {
         };
         if let Some(err) = parsed.error {
             tracing::warn!("summary request returned provider error: {err}");
-            return self.emit_summary(tx, None, None).await;
+            return self.emit_summary(tx, None, None, false).await;
         }
         let content_buf = parsed.content;
+        let reasoning_fallback = content_buf.is_empty() && !parsed.reasoning.trim().is_empty();
+        tracing::info!(
+            content_chars = content_buf.chars().count(),
+            reasoning_chars = parsed.reasoning.chars().count(),
+            tool_calls = parsed.tool_acc.len(),
+            finish_reason = ?parsed.finish_reason,
+            reasoning_fallback,
+            "wrap_up_summary"
+        );
+        if content_buf.is_empty() && !reasoning_fallback {
+            tracing::warn!(
+                finish_reason = ?parsed.finish_reason,
+                tool_calls = parsed.tool_acc.len(),
+                "wrap-up summary returned empty content"
+            );
+        }
 
-        self.emit_summary(
-            tx,
-            (!content_buf.is_empty()).then_some(content_buf),
-            parsed.usage,
-        )
-        .await
+        let (summary_content, already_streamed) = if !content_buf.is_empty() {
+            (Some(content_buf), true)
+        } else if reasoning_fallback {
+            (Some(parsed.reasoning.trim().to_string()), false)
+        } else {
+            (None, true)
+        };
+
+        self.emit_summary(tx, summary_content, parsed.usage, already_streamed)
+            .await
+    }
+
+    pub(crate) fn build_wrap_up_body(&self, clamped_max: u32) -> serde_json::Value {
+        let mut body = serde_json::json!({
+            "model": self.settings.model,
+            "messages": super::http::request_messages_json(&self.messages),
+            "temperature": self.settings.temperature_json(),
+            "max_tokens": clamped_max,
+            "stream": !self.settings.no_stream,
+        });
+        if !self.reasoning_replay {
+            super::http::strip_reasoning_fields(&mut body);
+        }
+        if !self.settings.no_stream && self.usage_supported {
+            body["stream_options"] = serde_json::json!({"include_usage": true});
+        }
+        if let Some(effort) = self.settings.auxiliary_effort() {
+            body["reasoning_effort"] = serde_json::json!(effort);
+        }
+        body
     }
 
     /// Push a final summary assistant turn and emit `Done`.
     ///
     /// If `content` is `None` (empty/failed model output), a canned summary is
-    /// streamed and persisted instead, so the turn always ends with a usable
-    /// assistant message. `usage` is the wrap-up request's own meter; the
-    /// message is fresh so attaching it cannot double-count.
+    /// streamed and persisted instead. When `already_streamed` is `false`,
+    /// `content` is also emitted as a [`AgentEvent::TextDelta`] so live
+    /// consumers see canned fallbacks (such as the blank-reply cap).
     pub(crate) async fn emit_summary(
         &mut self,
         tx: &mpsc::Sender<AgentEvent>,
         content: Option<String>,
         usage: Option<TokenUsage>,
+        already_streamed: bool,
     ) -> Result<()> {
         let had_content = content.is_some();
         let text = content.unwrap_or_else(|| {
@@ -221,9 +247,7 @@ impl Agent {
                 self.settings.max_iterations
             )
         });
-        // Stream the fallback so the user always sees a closing line, even when
-        // the model returned nothing.
-        if !had_content {
+        if !had_content || !already_streamed {
             let _ = tx.send(AgentEvent::TextDelta(text.clone())).await;
         }
         self.messages.push(ChatMessage {
